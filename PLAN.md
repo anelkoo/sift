@@ -6,7 +6,9 @@ Sift is one Windows tool for three jobs:
 2. **Disk usage**: see which folders and files take the most space (like TreeSize).
 3. **Uninstall** programs and clean up what they leave behind (like Revo Uninstaller).
 
-Written in Rust, open source (MIT).
+Written in Rust, open source (MIT). Two front ends: a GUI and a TUI (terminal UI), both on the same core.
+
+**Platforms:** Windows first. Linux and macOS come later. The core already compiles for them (a plain directory walk instead of the MFT), but they are not built or tested yet, and the uninstaller will need its own per-OS backend (package managers, `.app` bundles).
 
 ## Core idea
 
@@ -24,7 +26,8 @@ One Cargo workspace:
 | `sift-search` | Query the index: substring, wildcard, regex, filters (size, date, extension, path). |
 | `sift-uninstall` | Read installed programs from the registry, run their uninstallers, find and remove leftovers. |
 | `sift-service` | Optional Windows service that holds the index, so the GUI starts without admin rights. |
-| `sift-app` | GUI (Tauri 2 or egui, decided in milestone 1) plus a small CLI. |
+| `sift` | CLI and TUI (ratatui). |
+| `sift-gui` | GUI (Tauri 2 or egui, decided in milestone 2). |
 
 Key crates: `windows` (Win32 API: volume handles, `FSCTL_ENUM_USN_DATA`, `FSCTL_READ_USN_JOURNAL`, registry), `ntfs` as fallback, `rayon`, `regex`, `serde`.
 
@@ -45,11 +48,15 @@ Start with A. Move to B in milestone 4.
 
 ## Features by milestone
 
-### Milestone 1: index and search (CLI)
-- Enumerate MFT on one NTFS volume, build index, print count and time.
-- `sift find <pattern>`: substring and wildcard search with full paths.
-- Benchmark against `C:`: goal under 5 s for the first scan.
-- Fallback for non-NTFS drives (FAT32/exFAT, network): plain directory walk.
+### Milestone 1: index, search, CLI and TUI (started)
+- [x] Enumerate MFT on NTFS volumes (`FSCTL_ENUM_USN_DATA`), build index.
+- [x] Fallback for non-NTFS drives, folders, and runs without admin rights: parallel directory walk (`jwalk`).
+- [x] `sift find <terms>`: substring and wildcard search with full paths. `sift stats`: counts and timing.
+- [x] TUI (`sift` or `sift tui`, ratatui): live search, arrow keys, Enter shows the file in Explorer.
+- [x] Benchmark the MFT path on `C:` as admin: 3.19 million entries in 4.29 s (goal: under 5 s). The walk fallback took 321 s for 3.4 million entries.
+- [ ] Faster walk fallback (sizes come from the directory listing, no extra `stat` per file).
+
+Current layout: `crates/sift-core` (index and search) and `crates/sift` (CLI + TUI binary). The split into more crates below happens when the code needs it.
 
 ### Milestone 2: GUI with search
 - Search box with live results (virtualized list, results on each keystroke).
