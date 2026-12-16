@@ -95,33 +95,13 @@ impl Index {
     }
 
     fn add_walk(&mut self, root_id: u16, root: &Path) {
-        use std::collections::HashMap;
-        let mut dirs: HashMap<PathBuf, u32> = HashMap::new();
-        let walker = jwalk::WalkDir::new(root)
-            .skip_hidden(false)
-            .follow_links(false)
-            .process_read_dir(|_, _, _, children| {
-                children.retain(|e| e.as_ref().is_ok_and(|e|!is_pseudo_fs(&e.path())));
-            });
-        for entry in walker.into_iter().flatten() {
-            if entry.depth == 0 {
-                continue;
-            }
-            let parent = if entry.depth == 1 {
-                ROOT
-            } else {
-                match dirs.get(entry.parent_path.as_ref()) {
-                    Some(&p) => p,
-                    None => continue,
-                }
-            };
-            let is_dir = entry.file_type.is_dir();
-            let size = if is_dir { 0 } else { entry.metadata().map_or(0, |m| m.len()) };
-            let name = entry.file_name.to_string_lossy();
-            let id = self.push(root_id, parent, &name, is_dir, size);
-            if is_dir {
-                dirs.insert(entry.path(), id);
-            }
+        self.add_items(root_id, ROOT, scan_dir(root));
+    }
+
+    fn add_items(&mut self, root_id: u16, parent: u32, items: Vec<Item>) {
+        for it in items {
+            let id = self.push(root_id, parent, &it.name, it.is_dir, it.size);
+            self.add_items(root_id, id, it.children);
         }
     }
 
@@ -197,6 +177,58 @@ pub fn default_roots() -> Vec<PathBuf> {
     } else {
         vec![PathBuf::from("/")]
     }
+}
+
+/// `1536` → `1.5 KB`.
+pub fn human_size(n: u64) -> String {
+    const U: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut v = n as f64;
+    let mut u = 0;
+    while v >= 1024.0 && u < U.len() - 1 {
+        v /= 1024.0;
+        u += 1;
+    }
+    if u == 0 { format!("{n} B") } else { format!("{v:.1} {}", U[u]) }
+}
+
+/// Open the file manager with the file selected.
+pub fn reveal(p: &Path) {
+    let _ = if cfg!(windows) {
+        std::process::Command::new("explorer").arg(format!("/select,{}", p.display())).spawn()
+    } else if cfg!(target_os = "macos") {
+        std::process::Command::new("open").arg("-R").arg(p).spawn()
+    } else {
+        std::process::Command::new("xdg-open").arg(p.parent().unwrap_or(p)).spawn()
+    };
+}
+
+struct Item {
+    name: String,
+    is_dir: bool,
+    size: u64,
+    children: Vec<Item>,
+}
+
+/// Parallel walk. Sizes come from the directory listing itself (free on
+/// Windows), so there is no extra `stat` per file. Symlinks and junctions
+/// are not followed: their file type is not `is_dir`.
+fn scan_dir(dir: &Path) -> Vec<Item> {
+    let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };
+    let mut items: Vec<Item> = rd
+        .flatten()
+        .filter_map(|e| {
+            let is_dir = e.file_type().ok()?.is_dir();
+            let size = if is_dir { 0 } else { e.metadata().map_or(0, |m| m.len()) };
+            Some(Item { name: e.file_name().to_string_lossy().into_owned(), is_dir, size, children: Vec::new() })
+        })
+        .collect();
+    items.par_iter_mut().filter(|i| i.is_dir).for_each(|i| {
+        let p = dir.join(&i.name);
+        if !is_pseudo_fs(&p) {
+            i.children = scan_dir(&p);
+        }
+    });
+    items
 }
 
 /// Virtual filesystems that would only add noise or hang the walk.

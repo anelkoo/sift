@@ -27,7 +27,7 @@ One Cargo workspace:
 | `sift-uninstall` | Read installed programs from the registry, run their uninstallers, find and remove leftovers. |
 | `sift-service` | Optional Windows service that holds the index, so the GUI starts without admin rights. |
 | `sift` | CLI and TUI (ratatui). |
-| `sift-gui` | GUI (Tauri 2 or egui, decided in milestone 2). |
+| `sift-gui` | GUI (egui/eframe). |
 
 Key crates: `windows` (Win32 API: volume handles, `FSCTL_ENUM_USN_DATA`, `FSCTL_READ_USN_JOURNAL`, registry), `ntfs` as fallback, `rayon`, `regex`, `serde`.
 
@@ -54,12 +54,15 @@ Start with A. Move to B in milestone 4.
 - [x] `sift find <terms>`: substring and wildcard search with full paths. `sift stats`: counts and timing.
 - [x] TUI (`sift` or `sift tui`, ratatui): live search, arrow keys, Enter shows the file in Explorer.
 - [x] Benchmark the MFT path on `C:` as admin: 3.19 million entries in 4.29 s (goal: under 5 s). The walk fallback took 321 s for 3.4 million entries.
-- [ ] Faster walk fallback (sizes come from the directory listing, no extra `stat` per file).
+- [x] Faster walk fallback: own parallel walk (rayon + `read_dir`), sizes from the directory listing, no extra `stat` per file. `C:` went from 321 s to 54 s, `Documents` from 30 s to 0.5 s.
+- [ ] Find out why the walk sees about 3.43 million entries on `C:` and the MFT about 3.19 million.
 
 Current layout: `crates/sift-core` (index and search) and `crates/sift` (CLI + TUI binary). The split into more crates below happens when the code needs it.
 
-### Milestone 2: GUI with search
-- Search box with live results (virtualized list, results on each keystroke).
+### Milestone 2: GUI with search (prototype done)
+- [x] Search box with live results (virtualized list, results on each keystroke).
+- [x] Keyboard: arrows and Page Up/Down move, Enter or double-click shows the file in Explorer, Esc clears.
+- [ ] Run the search off the UI thread (43 ms on 3.4 million entries is fine now, but blocks typing on bigger indexes).
 - Columns: name, path, size, modified. Sort by any column.
 - Open, open folder, copy path, delete to Recycle Bin.
 - Live updates from the USN journal.
@@ -94,7 +97,7 @@ Current layout: `crates/sift-core` (index and search) and `crates/sift` (CLI + T
 
 ## Open decisions
 
-- GUI: Tauri 2 (web UI, easier to make pretty) or egui (pure Rust, smaller binary, faster lists). Decide after a small prototype of the result list with 1 million rows.
+- ~~GUI: Tauri 2 or egui.~~ **Decided: egui** (`crates/sift-gui`). The prototype shows 2.7 million results for `.` with 43 ms per search and 0.3 ms per frame while paging, because `ScrollArea::show_rows` only lays out the visible rows. Tauri was not prototyped: it would need a JS virtual list and an IPC call for every visible page, for no gain on this job.
 - Index persistence format: custom binary or `rkyv`.
 - Search syntax: copy Everything's (`ext:`, `size:>1gb`, `dm:today`) or keep it smaller.
 

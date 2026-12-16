@@ -4,7 +4,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::Line;
 use ratatui::widgets::{Block, List, ListState, Paragraph};
 use sift_core::Index;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -46,7 +46,7 @@ pub fn run(roots: Vec<PathBuf>) -> anyhow::Result<()> {
                 .iter()
                 .map(|&id| {
                     let h = ix.hit(id);
-                    let size = if h.is_dir { "dir".into() } else { human(h.size) };
+                    let size = if h.is_dir { "dir".into() } else { sift_core::human_size(h.size) };
                     Line::from(format!("{:>9}  {}", size, h.path.display()))
                 })
                 .collect(),
@@ -102,7 +102,7 @@ pub fn run(roots: Vec<PathBuf>) -> anyhow::Result<()> {
                 if let (Some(ix), Some(i)) = (&ix, state.selected())
                     && let Some(&id) = hits.get(i)
                 {
-                    reveal(&ix.hit(id).path);
+                    sift_core::reveal(&ix.hit(id).path);
                 }
             }
             _ => {}
@@ -110,26 +110,4 @@ pub fn run(roots: Vec<PathBuf>) -> anyhow::Result<()> {
     };
     ratatui::restore();
     result
-}
-
-fn human(n: u64) -> String {
-    const U: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
-    let mut v = n as f64;
-    let mut u = 0;
-    while v >= 1024.0 && u < U.len() - 1 {
-        v /= 1024.0;
-        u += 1;
-    }
-    if u == 0 { format!("{n} B") } else { format!("{v:.1} {}", U[u]) }
-}
-
-/// Open the file manager with the file selected.
-fn reveal(p: &Path) {
-    let _ = if cfg!(windows) {
-        std::process::Command::new("explorer").arg(format!("/select,{}", p.display())).spawn()
-    } else if cfg!(target_os = "macos") {
-        std::process::Command::new("open").arg("-R").arg(p).spawn()
-    } else {
-        std::process::Command::new("xdg-open").arg(p.parent().unwrap_or(p)).spawn()
-    };
 }
