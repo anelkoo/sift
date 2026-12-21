@@ -66,7 +66,9 @@ Start with A. Move to B in milestone 4.
 - [x] TUI (`sift` or `sift tui`, ratatui): live search, arrow keys, Enter shows the file in Explorer.
 - [x] Benchmark the MFT path on `C:` as admin: 3.19 million entries in 4.29 s (goal: under 5 s). The walk fallback took 321 s for 3.4 million entries.
 - [x] Faster walk fallback: own parallel walk (rayon + `read_dir`), sizes from the directory listing, no extra `stat` per file. `C:` went from 321 s to 54 s, `Documents` from 30 s to 0.5 s.
-- [ ] Build and test on Linux (CI on Ubuntu, plus a real run).
+- [x] CI on Windows and Ubuntu (build, test, clippy).
+- [x] Linux roots from `/proc/self/mountinfo` (disk filesystems only, nested mounts walked once); reveal through the FileManager1 D-Bus call.
+- [ ] Real run on a Linux machine.
 - [ ] Find out why the walk sees about 3.43 million entries on `C:` and the MFT about 3.19 million.
 
 Current layout: `crates/sift-core` (index and search) and `crates/sift` (CLI + TUI binary). The split into more crates below happens when the code needs it.

@@ -61,7 +61,7 @@ impl Index {
                 ix.roots.push((root.clone(), Method::Mft));
                 continue;
             }
-            ix.add_walk(id, root);
+            ix.add_walk(id, root, roots);
             ix.roots.push((root.clone(), Method::Walk));
         }
         ix.lower = ix.names.to_ascii_lowercase();
@@ -94,8 +94,10 @@ impl Index {
         id
     }
 
-    fn add_walk(&mut self, root_id: u16, root: &Path) {
-        self.add_items(root_id, ROOT, scan_dir(root));
+    fn add_walk(&mut self, root_id: u16, root: &Path, all_roots: &[PathBuf]) {
+        // Other roots nested below this one (e.g. /home inside /) are walked on their own.
+        let skip: Vec<&Path> = all_roots.iter().map(|r| r.as_path()).filter(|r| *r != root).collect();
+        self.add_items(root_id, ROOT, scan_dir(root, &skip));
     }
 
     fn add_items(&mut self, root_id: u16, parent: u32, items: Vec<Item>) {
@@ -167,7 +169,8 @@ impl Index {
     }
 }
 
-/// Default roots: every drive on Windows, `/` elsewhere.
+/// Default roots: every drive on Windows, every real mounted filesystem on
+/// Linux, `/` elsewhere.
 pub fn default_roots() -> Vec<PathBuf> {
     if cfg!(windows) {
         (b'A'..=b'Z')
@@ -175,8 +178,66 @@ pub fn default_roots() -> Vec<PathBuf> {
             .filter(|p| p.exists())
             .collect()
     } else {
+        #[cfg(target_os = "linux")]
+        if let Ok(text) = std::fs::read_to_string("/proc/self/mountinfo") {
+            let roots = parse_mountinfo(&text);
+            if !roots.is_empty() {
+                return roots;
+            }
+        }
         vec![PathBuf::from("/")]
     }
+}
+
+/// Mount points of disk filesystems from `/proc/self/mountinfo`. Pseudo and
+/// network filesystems are left out. Mounts of the same device (bind mounts,
+/// btrfs subvolumes) count once, at the shortest path: the others are reached
+/// by walking into it.
+#[cfg(any(target_os = "linux", test))]
+fn parse_mountinfo(text: &str) -> Vec<PathBuf> {
+    const DISK_FS: [&str; 15] = [
+        "ext2", "ext3", "ext4", "xfs", "btrfs", "f2fs", "vfat", "exfat", "ntfs", "ntfs3", "fuseblk", "zfs",
+        "jfs", "reiserfs", "bcachefs",
+    ];
+    let mut by_dev: Vec<(&str, String)> = Vec::new();
+    for line in text.lines() {
+        let Some((head, tail)) = line.split_once(" - ") else { continue };
+        let fields: Vec<&str> = head.split(' ').collect();
+        let fstype = tail.split(' ').next().unwrap_or("");
+        if fields.len() < 5 || !DISK_FS.contains(&fstype) {
+            continue;
+        }
+        let (dev, mount) = (fields[2], unescape_mount(fields[4]));
+        match by_dev.iter_mut().find(|(d, _)| *d == dev) {
+            Some(e) if mount.len() < e.1.len() => e.1 = mount,
+            Some(_) => {}
+            None => by_dev.push((dev, mount)),
+        }
+    }
+    let mut roots: Vec<PathBuf> = by_dev.into_iter().map(|(_, m)| PathBuf::from(m)).collect();
+    roots.sort();
+    roots
+}
+
+/// `/mnt/my\040disk` → `/mnt/my disk` (mountinfo writes space, tab, newline and backslash as octal).
+#[cfg(any(target_os = "linux", test))]
+fn unescape_mount(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\\'
+            && i + 3 < b.len()
+            && let Ok(v) = u8::from_str_radix(&s[i + 1..i + 4], 8)
+        {
+            out.push(v);
+            i += 4;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// `1536` → `1.5 KB`.
@@ -193,6 +254,23 @@ pub fn human_size(n: u64) -> String {
 
 /// Open the file manager with the file selected.
 pub fn reveal(p: &Path) {
+    #[cfg(target_os = "linux")]
+    {
+        // The FileManager1 D-Bus interface selects the file in Nautilus, Dolphin, Nemo, Thunar...
+        let uri = format!("file://{}", p.display());
+        let ok = std::process::Command::new("dbus-send")
+            .args(["--session", "--print-reply", "--reply-timeout=2000", "--dest=org.freedesktop.FileManager1"])
+            .args(["/org/freedesktop/FileManager1", "org.freedesktop.FileManager1.ShowItems"])
+            .arg(format!("array:string:{uri}"))
+            .arg("string:")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if ok {
+            return;
+        }
+    }
     let _ = if cfg!(windows) {
         std::process::Command::new("explorer").arg(format!("/select,{}", p.display())).spawn()
     } else if cfg!(target_os = "macos") {
@@ -212,7 +290,7 @@ struct Item {
 /// Parallel walk. Sizes come from the directory listing itself (free on
 /// Windows), so there is no extra `stat` per file. Symlinks and junctions
 /// are not followed: their file type is not `is_dir`.
-fn scan_dir(dir: &Path) -> Vec<Item> {
+fn scan_dir(dir: &Path, skip: &[&Path]) -> Vec<Item> {
     let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };
     let mut items: Vec<Item> = rd
         .flatten()
@@ -224,8 +302,8 @@ fn scan_dir(dir: &Path) -> Vec<Item> {
         .collect();
     items.par_iter_mut().filter(|i| i.is_dir).for_each(|i| {
         let p = dir.join(&i.name);
-        if !is_pseudo_fs(&p) {
-            i.children = scan_dir(&p);
+        if !is_pseudo_fs(&p) && !skip.contains(&p.as_path()) {
+            i.children = scan_dir(&p, skip);
         }
     });
     items
@@ -271,6 +349,22 @@ mod tests {
         assert!(glob(b"l?b.*", b"lib.rs"));
         assert!(!glob(b"*.rs", b"lib.rst"));
         assert!(glob(b"*", b""));
+    }
+
+    #[test]
+    fn mountinfo_roots() {
+        let t = "\
+22 1 8:2 / / rw - ext4 /dev/sda2 rw
+23 22 0:5 / /proc rw - proc proc rw
+24 22 8:3 / /home rw - btrfs /dev/sda3 rw
+25 22 8:3 /sub /home/sub rw - btrfs /dev/sda3 rw
+26 22 8:17 / /mnt/my\\040disk rw - exfat /dev/sdb1 rw
+27 22 0:30 / /mnt/nas rw - nfs4 srv:/x rw
+28 22 0:31 / /tmp rw - tmpfs tmpfs rw
+";
+        let roots = parse_mountinfo(t);
+        let want: Vec<PathBuf> = ["/", "/home", "/mnt/my disk"].iter().map(PathBuf::from).collect();
+        assert_eq!(roots, want);
     }
 
     #[test]
