@@ -419,7 +419,23 @@ struct Disk {
     rows: Vec<Row>,
     built: bool,
     selected: Option<usize>,
+    view: DiskView,
+    /// Top lists are computed once per index, the first time they are shown.
+    files: Option<Vec<(u32, u64)>>,
+    folders: Option<Vec<(u32, u64)>>,
+    exts: Option<Vec<(String, u64, u64)>>,
 }
+
+#[derive(Default, PartialEq, Clone, Copy)]
+enum DiskView {
+    #[default]
+    Tree,
+    Files,
+    Folders,
+    Types,
+}
+
+const TOP_N: usize = 1000;
 
 impl Disk {
     fn rebuild(&mut self, ix: &Index) {
@@ -447,6 +463,145 @@ impl Disk {
     }
 
     fn show(&mut self, ui: &mut egui::Ui, ix: &Index) {
+        ui.horizontal(|ui| {
+            let before = self.view;
+            ui.selectable_value(&mut self.view, DiskView::Tree, "Folders");
+            ui.selectable_value(&mut self.view, DiskView::Files, "Largest files");
+            ui.selectable_value(&mut self.view, DiskView::Folders, "Largest folders");
+            ui.selectable_value(&mut self.view, DiskView::Types, "File types");
+            if before != self.view {
+                self.selected = None;
+            }
+        });
+        ui.add_space(4.0);
+        match self.view {
+            DiskView::Tree => self.tree(ui, ix),
+            DiskView::Files => {
+                let items = self.files.get_or_insert_with(|| ix.largest_files(TOP_N));
+                if let Some(i) = Self::list(ui, ix, items, &mut self.selected) {
+                    sift_core::reveal(&ix.path(i));
+                }
+            }
+            DiskView::Folders => {
+                let items = self.folders.get_or_insert_with(|| ix.largest_folders(TOP_N));
+                if let Some(i) = Self::list(ui, ix, items, &mut self.selected) {
+                    sift_core::reveal(&ix.path(i));
+                }
+            }
+            DiskView::Types => {
+                let items = self.exts.get_or_insert_with(|| ix.by_extension(TOP_N));
+                Self::types(ui, items);
+            }
+        }
+    }
+
+    /// Rows of `(id, bytes)`: name, folder and size. Returns the id of a double-clicked row.
+    fn list(ui: &mut egui::Ui, ix: &Index, items: &[(u32, u64)], selected: &mut Option<usize>) -> Option<u32> {
+        let mut reveal = None;
+        egui::ScrollArea::vertical().auto_shrink(false).show_rows(ui, ROW_H, items.len(), |ui, range| {
+            for i in range {
+                let (id, bytes) = items[i];
+                let (rect, resp) =
+                    ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW_H), egui::Sense::click());
+                let v = ui.visuals();
+                if *selected == Some(i) {
+                    ui.painter().rect_filled(rect, 4.0, v.selection.bg_fill);
+                } else if resp.hovered() {
+                    ui.painter().rect_filled(rect, 4.0, v.widgets.hovered.weak_bg_fill);
+                }
+                let (text, weak) = (v.text_color(), v.weak_text_color());
+                let info = ix.info(id);
+                let name_w = (rect.width() * 0.3).max(160.0);
+                let size_w = SIZE_W + 8.0;
+                let p = ui.painter();
+                let cell = |x0: f32, x1: f32| {
+                    egui::Rect::from_min_max(
+                        egui::pos2(rect.left() + x0, rect.top()),
+                        egui::pos2(rect.left() + x1 - 6.0, rect.bottom()),
+                    )
+                };
+                let name = if info.is_dir { format!("{}\\", info.name) } else { info.name.to_string() };
+                p.with_clip_rect(cell(0.0, name_w)).text(
+                    egui::pos2(rect.left() + 8.0, rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    name,
+                    egui::FontId::proportional(14.0),
+                    text,
+                );
+                let dir = ix.path(id).parent().map(|d| d.display().to_string()).unwrap_or_default();
+                p.with_clip_rect(cell(name_w, rect.width() - size_w)).text(
+                    egui::pos2(rect.left() + name_w + 8.0, rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    dir,
+                    egui::FontId::proportional(12.5),
+                    weak,
+                );
+                p.text(
+                    egui::pos2(rect.right() - 8.0, rect.center().y),
+                    egui::Align2::RIGHT_CENTER,
+                    sift_core::human_size(bytes),
+                    egui::FontId::monospace(12.5),
+                    weak,
+                );
+                if resp.clicked() {
+                    *selected = Some(i);
+                }
+                if resp.double_clicked() {
+                    reveal = Some(id);
+                }
+            }
+        });
+        reveal
+    }
+
+    /// One row per extension: name, a bar relative to the biggest, count and size.
+    fn types(ui: &mut egui::Ui, items: &[(String, u64, u64)]) {
+        let max = items.first().map_or(1, |e| e.1.max(1));
+        egui::ScrollArea::vertical().auto_shrink(false).show_rows(ui, ROW_H, items.len(), |ui, range| {
+            for i in range {
+                let (ext, bytes, count) = &items[i];
+                let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW_H), egui::Sense::hover());
+                let v = ui.visuals();
+                let (text, weak, accent) = (v.text_color(), v.weak_text_color(), v.selection.bg_fill);
+                let p = ui.painter();
+                let label = if ext.is_empty() { "(no extension)".to_string() } else { format!(".{ext}") };
+                p.text(
+                    egui::pos2(rect.left() + 8.0, rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    label,
+                    egui::FontId::proportional(14.0),
+                    text,
+                );
+                let bar_x = rect.left() + 180.0;
+                let avail = (rect.width() - 180.0 - SIZE_W - 120.0).max(0.0);
+                let frac = *bytes as f32 / max as f32;
+                p.rect_filled(
+                    egui::Rect::from_min_size(
+                        egui::pos2(bar_x, rect.top() + 6.0),
+                        egui::vec2(avail * frac, ROW_H - 12.0),
+                    ),
+                    2.0,
+                    accent,
+                );
+                p.text(
+                    egui::pos2(rect.right() - SIZE_W - 16.0, rect.center().y),
+                    egui::Align2::RIGHT_CENTER,
+                    format!("{count} files"),
+                    egui::FontId::proportional(12.5),
+                    weak,
+                );
+                p.text(
+                    egui::pos2(rect.right() - 8.0, rect.center().y),
+                    egui::Align2::RIGHT_CENTER,
+                    sift_core::human_size(*bytes),
+                    egui::FontId::monospace(12.5),
+                    weak,
+                );
+            }
+        });
+    }
+
+    fn tree(&mut self, ui: &mut egui::Ui, ix: &Index) {
         if !self.built {
             // Open the drives so the first view already shows something.
             for r in 0..ix.roots().len() as u16 {

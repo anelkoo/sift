@@ -88,7 +88,7 @@ Current layout: `crates/sift-core` (index and search) and `crates/sift` (CLI + T
 - [x] Tree view of folders sorted by size, with a bar per row (tab "Disk usage"; click opens a folder, double-click shows it in the file manager). Folder sizes are summed once after the scan.
 - Treemap view (squarified).
 - Size vs. allocated size (compressed and sparse files, hard links counted once).
-- Top lists: biggest files, biggest folders, by extension.
+- [x] Top lists: largest files, largest folders (own files only, subfolders not counted), file types by size and count. Top 1000 each.
 - Select from the search results: "show this in the disk view".
 
 ### Milestone 4: uninstaller

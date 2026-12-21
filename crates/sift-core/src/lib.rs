@@ -170,6 +170,47 @@ impl Index {
         self.tops.iter().filter(|&&i| self.nodes[i as usize].root == root).map(|&i| self.totals[i as usize]).sum()
     }
 
+    /// The `n` biggest files as `(id, size)`, biggest first.
+    pub fn largest_files(&self, n: usize) -> Vec<(u32, u64)> {
+        let items = (0..self.nodes.len())
+            .filter(|&i| !self.nodes[i].is_dir && self.nodes[i].size > 0)
+            .map(|i| (i as u32, self.nodes[i].size))
+            .collect();
+        top_n(items, n)
+    }
+
+    /// The `n` folders whose own files add up to the most, as `(id, bytes)`.
+    /// Subfolders do not count, so a parent does not just repeat its biggest child.
+    pub fn largest_folders(&self, n: usize) -> Vec<(u32, u64)> {
+        let mut own = vec![0u64; self.nodes.len()];
+        for (i, node) in self.nodes.iter().enumerate() {
+            if !node.is_dir && node.parent != ROOT && node.parent as usize != i {
+                own[node.parent as usize] += node.size;
+            }
+        }
+        let items = own.iter().enumerate().filter(|&(_, &b)| b > 0).map(|(i, &b)| (i as u32, b)).collect();
+        top_n(items, n)
+    }
+
+    /// Size and count per file extension (lowercase, `""` for none), biggest first.
+    pub fn by_extension(&self, n: usize) -> Vec<(String, u64, u64)> {
+        let mut map: std::collections::HashMap<&str, (u64, u64)> = std::collections::HashMap::new();
+        for node in self.nodes.iter().filter(|n| !n.is_dir) {
+            let name = &self.lower[node.name_start as usize..(node.name_start + node.name_len) as usize];
+            let ext = match name.rsplit_once('.') {
+                Some((stem, ext)) if !stem.is_empty() => ext,
+                _ => "",
+            };
+            let e = map.entry(ext).or_default();
+            e.0 += node.size;
+            e.1 += 1;
+        }
+        let mut v: Vec<_> = map.into_iter().map(|(k, (b, c))| (k.to_string(), b, c)).collect();
+        v.sort_by_key(|e| std::cmp::Reverse(e.1));
+        v.truncate(n);
+        v
+    }
+
     fn sorted_by_total(&self, ids: &[u32]) -> Vec<u32> {
         let mut v = ids.to_vec();
         v.par_sort_by_key(|&i| std::cmp::Reverse(self.totals[i as usize]));
@@ -299,6 +340,19 @@ impl Index {
         hits.truncate(limit);
         hits
     }
+}
+
+/// Keep the `n` entries with the biggest value, biggest first.
+fn top_n(mut items: Vec<(u32, u64)>, n: usize) -> Vec<(u32, u64)> {
+    if n == 0 {
+        return Vec::new();
+    }
+    if items.len() > n {
+        items.select_nth_unstable_by_key(n - 1, |e| std::cmp::Reverse(e.1));
+        items.truncate(n);
+    }
+    items.sort_by_key(|e| std::cmp::Reverse(e.1));
+    items
 }
 
 /// Default roots: every drive on Windows, every real mounted filesystem on
@@ -542,6 +596,23 @@ mod tests {
         let a = ix.search("a", 10).into_iter().find(|&i| ix.info(i).name == "a").unwrap();
         let kids: Vec<_> = ix.children_by_size(a).iter().map(|&i| ix.info(i).total).collect();
         assert_eq!(kids, [10, 5]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn top_lists() {
+        let dir = std::env::temp_dir().join(format!("sift-top-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("a").join("b")).unwrap();
+        std::fs::write(dir.join("a").join("f1.TXT"), [0u8; 10]).unwrap();
+        std::fs::write(dir.join("a").join("b").join("f2.txt"), [0u8; 5]).unwrap();
+        std::fs::write(dir.join("g.bin"), [0u8; 100]).unwrap();
+        let ix = Index::build(std::slice::from_ref(&dir));
+        let files: Vec<_> = ix.largest_files(2).iter().map(|e| e.1).collect();
+        assert_eq!(files, [100, 10]);
+        let folders: Vec<_> = ix.largest_folders(5).iter().map(|e| (ix.info(e.0).name.to_string(), e.1)).collect();
+        assert_eq!(folders, [("a".to_string(), 10), ("b".to_string(), 5)]);
+        let exts = ix.by_extension(5);
+        assert_eq!(exts, [("bin".to_string(), 100, 1), ("txt".to_string(), 15, 2)]);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
