@@ -8,7 +8,18 @@ Sift is one Windows tool for three jobs:
 
 Written in Rust, open source (MIT). Two front ends: a GUI and a TUI (terminal UI), both on the same core.
 
-**Platforms:** Windows first. Linux and macOS come later. The core already compiles for them (a plain directory walk instead of the MFT), but they are not built or tested yet, and the uninstaller will need its own per-OS backend (package managers, `.app` bundles).
+**Platforms:** Windows and Linux, both fully supported: every feature in this plan works on both. macOS comes later (not before Linux is done). The core already compiles on Unix (a plain directory walk instead of the MFT), but Linux is not built or tested yet. Per-OS parts:
+
+| Part | Windows | Linux |
+|---|---|---|
+| Index | MFT + USN journal | directory walk + `inotify` (or `fanotify`) for live updates |
+| Roots | drive letters | mount points from `/proc/self/mountinfo`, skipping pseudo filesystems |
+| Admin rights | needed for the MFT | not needed; unreadable folders are skipped |
+| Uninstaller | registry, Store apps | `dpkg`/`apt`, `rpm`/`dnf`, `pacman`, Flatpak, Snap, AppImage |
+| Leftovers | AppData, registry, tasks | `~/.config`, `~/.local/share`, `~/.cache`, `/etc`, systemd units, `.desktop` files |
+| Delete | Recycle Bin | freedesktop Trash |
+| Reveal | Explorer | file manager over D-Bus, else `xdg-open` on the folder |
+| Release | installer, zip | `.deb`, `.rpm`, AppImage, tarball |
 
 ## Core idea
 
@@ -55,6 +66,7 @@ Start with A. Move to B in milestone 4.
 - [x] TUI (`sift` or `sift tui`, ratatui): live search, arrow keys, Enter shows the file in Explorer.
 - [x] Benchmark the MFT path on `C:` as admin: 3.19 million entries in 4.29 s (goal: under 5 s). The walk fallback took 321 s for 3.4 million entries.
 - [x] Faster walk fallback: own parallel walk (rayon + `read_dir`), sizes from the directory listing, no extra `stat` per file. `C:` went from 321 s to 54 s, `Documents` from 30 s to 0.5 s.
+- [ ] Build and test on Linux (CI on Ubuntu, plus a real run).
 - [ ] Find out why the walk sees about 3.43 million entries on `C:` and the MFT about 3.19 million.
 
 Current layout: `crates/sift-core` (index and search) and `crates/sift` (CLI + TUI binary). The split into more crates below happens when the code needs it.
@@ -62,10 +74,11 @@ Current layout: `crates/sift-core` (index and search) and `crates/sift` (CLI + T
 ### Milestone 2: GUI with search (prototype done)
 - [x] Search box with live results (virtualized list, results on each keystroke).
 - [x] Keyboard: arrows and Page Up/Down move, Enter or double-click shows the file in Explorer, Esc clears.
-- [ ] Run the search off the UI thread (43 ms on 3.4 million entries is fine now, but blocks typing on bigger indexes).
+- [x] Run the search off the UI thread (search thread, newest query wins, stale results dropped).
+- [ ] GUI on Linux: X11 and Wayland, check scaling and fonts.
 - Columns: name, path, size, modified. Sort by any column.
-- Open, open folder, copy path, delete to Recycle Bin.
-- Live updates from the USN journal.
+- Open, open folder, copy path, delete to Recycle Bin / freedesktop Trash.
+- Live updates: USN journal on Windows, `inotify` on Linux.
 
 ### Milestone 3: disk usage view
 - Tree view of folders sorted by size, with a bar per row.
@@ -75,6 +88,16 @@ Current layout: `crates/sift-core` (index and search) and `crates/sift` (CLI + T
 - Select from the search results: "show this in the disk view".
 
 ### Milestone 4: uninstaller
+
+Same UI on both systems, one backend per OS behind a shared trait.
+
+**Linux backend**
+- List installed packages from `dpkg`, `rpm`, `pacman`, Flatpak, Snap, plus AppImages and `.desktop` entries.
+- Remove through the package manager (`pkexec` for the privilege prompt), including its config purge option.
+- Leftover scan after removal: `~/.config`, `~/.local/share`, `~/.cache`, `~/.var/app` (Flatpak), `/etc`, `/opt`, systemd units, autostart and `.desktop` files, cron jobs.
+- Same safety rules: nothing under `/usr`, `/bin`, `/lib`, `/boot` selected by default; deletes go to the Trash.
+
+**Windows backend**
 - List installed programs from `HKLM` and `HKCU` `...\Uninstall` (64- and 32-bit views) plus Store apps (`Get-AppxPackage` equivalent through WinRT).
 - Show size, publisher, install date, install location.
 - Run the program's own uninstaller (`UninstallString`, prefer `QuietUninstallString` only on request).
@@ -85,8 +108,9 @@ Current layout: `crates/sift-core` (index and search) and `crates/sift` (CLI + T
 ### Milestone 5: polish and release
 - Settings: which drives, excluded paths, hotkey to open Sift.
 - Tray icon and global hotkey.
-- Installer (Inno Setup or MSI via `cargo-wix`) and portable zip.
-- GitHub Actions: build, test, release on tag.
+- Windows: installer (Inno Setup or MSI via `cargo-wix`) and portable zip.
+- Linux: `.deb`, `.rpm`, AppImage and tarball.
+- GitHub Actions: build and test on Windows and Ubuntu, release on tag.
 
 ## Safety rules
 
@@ -104,5 +128,5 @@ Current layout: `crates/sift-core` (index and search) and `crates/sift` (CLI + T
 ## Not planned
 
 - File content search (maybe later).
-- Linux or macOS.
+- macOS (later, after Linux).
 - Registry "cleaning" beyond leftovers of a program the user just uninstalled.

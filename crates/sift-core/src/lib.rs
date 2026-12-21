@@ -278,7 +278,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("sift-test-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("Sub")).unwrap();
         std::fs::write(dir.join("Sub").join("Hello.TXT"), b"12345").unwrap();
-        let ix = Index::build(&[dir.clone()]);
+        let ix = Index::build(std::slice::from_ref(&dir));
         let hits = ix.search("hello", 10);
         assert_eq!(hits.len(), 1);
         let h = ix.hit(hits[0]);

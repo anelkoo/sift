@@ -2,7 +2,7 @@
 
 use eframe::egui;
 use sift_core::Index;
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 const ROW_H: f32 = 36.0;
@@ -20,7 +20,11 @@ fn main() -> eframe::Result {
 
 struct App {
     rx: Option<mpsc::Receiver<Index>>,
-    ix: Option<Index>,
+    ix: Option<Arc<Index>>,
+    /// Queries go to the search thread; results come back tagged with the query's number.
+    query_tx: Option<mpsc::Sender<(u64, String)>>,
+    result_rx: Option<mpsc::Receiver<(u64, Vec<u32>, Duration)>>,
+    sent: u64,
     started: Instant,
     index_time: Duration,
     query: String,
@@ -42,6 +46,9 @@ impl App {
         App {
             rx: Some(rx),
             ix: None,
+            query_tx: None,
+            result_rx: None,
+            sent: 0,
             started: Instant::now(),
             index_time: Duration::ZERO,
             query: String::new(),
@@ -53,13 +60,33 @@ impl App {
         }
     }
 
+    /// Send the current query to the search thread. Typing never waits for it.
     fn search(&mut self) {
-        if let Some(ix) = &self.ix {
-            let t = Instant::now();
-            self.hits = ix.search(&self.query, usize::MAX);
-            self.search_time = t.elapsed();
-            self.selected = (!self.hits.is_empty()).then_some(0);
+        if let Some(tx) = &self.query_tx {
+            self.sent += 1;
+            let _ = tx.send((self.sent, self.query.clone()));
         }
+    }
+
+    fn start_search_thread(&mut self, ix: Arc<Index>, ctx: egui::Context) {
+        let (query_tx, query_rx) = mpsc::channel::<(u64, String)>();
+        let (result_tx, result_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            while let Ok(mut q) = query_rx.recv() {
+                // Skip queries that were already replaced by newer keystrokes.
+                while let Ok(newer) = query_rx.try_recv() {
+                    q = newer;
+                }
+                let t = Instant::now();
+                let hits = ix.search(&q.1, usize::MAX);
+                if result_tx.send((q.0, hits, t.elapsed())).is_err() {
+                    break;
+                }
+                ctx.request_repaint();
+            }
+        });
+        self.query_tx = Some(query_tx);
+        self.result_rx = Some(result_rx);
     }
 
     fn reveal_selected(&self) {
@@ -79,9 +106,22 @@ impl eframe::App for App {
             && let Ok(ix) = rx.try_recv()
         {
             self.index_time = self.started.elapsed();
-            self.ix = Some(ix);
+            let ix = Arc::new(ix);
+            self.ix = Some(ix.clone());
             self.rx = None;
+            self.start_search_thread(ix, ui.ctx().clone());
             self.search();
+        }
+
+        // Take the newest finished search; drop results of replaced queries.
+        if let Some(rx) = &self.result_rx {
+            while let Ok((id, hits, took)) = rx.try_recv() {
+                if id == self.sent {
+                    self.hits = hits;
+                    self.search_time = took;
+                    self.selected = (!self.hits.is_empty()).then_some(0);
+                }
+            }
         }
 
         // Keyboard: arrows move the selection, Enter reveals, Esc clears.
