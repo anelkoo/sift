@@ -78,7 +78,7 @@ Current layout: `crates/sift-core` (index and search) and `crates/sift` (CLI + T
 - [x] Keyboard: arrows and Page Up/Down move, Enter or double-click shows the file in Explorer, Esc clears.
 - [x] Run the search off the UI thread (search thread, newest query wins, stale results dropped).
 - [ ] GUI on Linux: X11 and Wayland, check scaling and fonts.
-- Columns: name, path, size, modified. Sort by any column.
+- [x] Columns: name, path, size, modified. Click a header to sort: ascending, descending, back to relevance. Sizes and dates are empty for MFT-indexed drives until the MFT scan reads them.
 - Open, open folder, copy path, delete to Recycle Bin / freedesktop Trash.
 - Live updates: USN journal on Windows, `inotify` on Linux.
 

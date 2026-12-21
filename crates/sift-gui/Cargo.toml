@@ -6,3 +6,4 @@ edition = "2024"
 [dependencies]
 eframe = "0.38.1"
 sift-core = { version = "0.1.0", path = "../sift-core" }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }

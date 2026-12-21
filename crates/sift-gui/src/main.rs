@@ -1,11 +1,24 @@
 #![windows_subsystem = "windows"]
 
 use eframe::egui;
-use sift_core::Index;
+use sift_core::{Index, SortKey};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
-const ROW_H: f32 = 36.0;
+const ROW_H: f32 = 24.0;
+const SIZE_W: f32 = 90.0;
+const DATE_W: f32 = 140.0;
+
+/// Sort choice: `None` keeps the relevance order from the search.
+type Sort = Option<(SortKey, bool)>;
+
+fn format_date(secs: u32) -> String {
+    use chrono::{DateTime, Local};
+    match DateTime::from_timestamp(secs as i64, 0) {
+        Some(t) if secs > 0 => t.with_timezone(&Local).format("%Y-%m-%d %H:%M").to_string(),
+        _ => String::new(),
+    }
+}
 
 fn main() -> eframe::Result {
     let opts = eframe::NativeOptions {
@@ -22,9 +35,10 @@ struct App {
     rx: Option<mpsc::Receiver<Index>>,
     ix: Option<Arc<Index>>,
     /// Queries go to the search thread; results come back tagged with the query's number.
-    query_tx: Option<mpsc::Sender<(u64, String)>>,
+    query_tx: Option<mpsc::Sender<(u64, String, Sort)>>,
     result_rx: Option<mpsc::Receiver<(u64, Vec<u32>, Duration)>>,
     sent: u64,
+    sort: Sort,
     started: Instant,
     index_time: Duration,
     query: String,
@@ -49,6 +63,7 @@ impl App {
             query_tx: None,
             result_rx: None,
             sent: 0,
+            sort: None,
             started: Instant::now(),
             index_time: Duration::ZERO,
             query: String::new(),
@@ -64,12 +79,12 @@ impl App {
     fn search(&mut self) {
         if let Some(tx) = &self.query_tx {
             self.sent += 1;
-            let _ = tx.send((self.sent, self.query.clone()));
+            let _ = tx.send((self.sent, self.query.clone(), self.sort));
         }
     }
 
     fn start_search_thread(&mut self, ix: Arc<Index>, ctx: egui::Context) {
-        let (query_tx, query_rx) = mpsc::channel::<(u64, String)>();
+        let (query_tx, query_rx) = mpsc::channel::<(u64, String, Sort)>();
         let (result_tx, result_rx) = mpsc::channel();
         std::thread::spawn(move || {
             while let Ok(mut q) = query_rx.recv() {
@@ -78,7 +93,10 @@ impl App {
                     q = newer;
                 }
                 let t = Instant::now();
-                let hits = ix.search(&q.1, usize::MAX);
+                let mut hits = ix.search(&q.1, usize::MAX);
+                if let Some((key, desc)) = q.2 {
+                    ix.sort(&mut hits, key, desc);
+                }
                 if result_tx.send((q.0, hits, t.elapsed())).is_err() {
                     break;
                 }
@@ -205,6 +223,38 @@ impl eframe::App for App {
             ui.weak(format!("{} results", n));
             ui.add_space(4.0);
 
+            // Rows sit inside the scroll area, which reserves room for its bar.
+            let cols = Cols::new(ui.available_width() - ui.spacing().scroll.allocated_width());
+            let (hrect, _) = ui.allocate_exact_size(egui::vec2(cols.total, ROW_H), egui::Sense::hover());
+            let mut sort_click = None;
+            for (key, label, x0, x1, right) in [
+                (SortKey::Name, "Name", cols.name.0, cols.name.1, false),
+                (SortKey::Path, "Path", cols.path.0, cols.path.1, false),
+                (SortKey::Size, "Size", cols.size.0, cols.size.1, true),
+                (SortKey::Modified, "Modified", cols.date.0, cols.date.1, false),
+            ] {
+                let cell = egui::Rect::from_min_max(
+                    egui::pos2(hrect.left() + x0, hrect.top()),
+                    egui::pos2(hrect.left() + x1, hrect.bottom()),
+                );
+                let resp = ui.interact(cell, ui.scope_id().with(label), egui::Sense::click());
+                let arrow = match self.sort {
+                    Some((k, desc)) if k == key => if desc { " ↓" } else { " ↑" },
+                    _ => "",
+                };
+                let color = if resp.hovered() { ui.visuals().text_color() } else { ui.visuals().strong_text_color() };
+                let (pos, align) = if right {
+                    (egui::pos2(cell.right() - 4.0, cell.center().y), egui::Align2::RIGHT_CENTER)
+                } else {
+                    (egui::pos2(cell.left() + 8.0, cell.center().y), egui::Align2::LEFT_CENTER)
+                };
+                ui.painter().text(pos, align, format!("{label}{arrow}"), egui::FontId::proportional(12.5), color);
+                if resp.clicked() {
+                    sort_click = Some(key);
+                }
+            }
+            ui.separator();
+
             let mut area = egui::ScrollArea::vertical().auto_shrink(false);
             if moved && let Some(sel) = self.selected {
                 // Keep the selected row on screen when the keyboard moves it.
@@ -234,18 +284,31 @@ impl eframe::App for App {
                     }
                     let text = if selected { v.selection.stroke.color } else { v.text_color() };
                     let weak = if selected { text } else { v.weak_text_color() };
-                    let left = rect.left() + 8.0;
-                    let p = ui.painter();
+                    let cols = Cols::new(rect.width());
                     let name = if h.is_dir { format!("{}\\", h.name) } else { h.name.to_string() };
-                    p.text(egui::pos2(left, rect.top() + 3.0), egui::Align2::LEFT_TOP, name,
-                        egui::FontId::proportional(14.0), text);
                     let dir = h.path.parent().map(|d| d.display().to_string()).unwrap_or_default();
-                    p.text(egui::pos2(left, rect.bottom() - 3.0), egui::Align2::LEFT_BOTTOM, dir,
-                        egui::FontId::proportional(11.5), weak);
-                    if !h.is_dir && h.size > 0 {
-                        p.text(egui::pos2(rect.right() - 12.0, rect.center().y), egui::Align2::RIGHT_CENTER,
-                            sift_core::human_size(h.size), egui::FontId::monospace(12.5), weak);
-                    }
+                    let size = if !h.is_dir && h.size > 0 { sift_core::human_size(h.size) } else { String::new() };
+                    let date = format_date(h.modified);
+                    let cell = |(x0, x1): (f32, f32)| {
+                        egui::Rect::from_min_max(
+                            egui::pos2(rect.left() + x0, rect.top()),
+                            egui::pos2(rect.left() + x1 - 6.0, rect.bottom()),
+                        )
+                    };
+                    let put = |c: (f32, f32), text: String, color, right: bool, font: egui::FontId| {
+                        let r = cell(c);
+                        let p = ui.painter().with_clip_rect(r);
+                        let (pos, align) = if right {
+                            (egui::pos2(r.right(), r.center().y), egui::Align2::RIGHT_CENTER)
+                        } else {
+                            (egui::pos2(r.left() + 8.0, r.center().y), egui::Align2::LEFT_CENTER)
+                        };
+                        p.text(pos, align, text, font, color);
+                    };
+                    put(cols.name, name, text, false, egui::FontId::proportional(14.0));
+                    put(cols.path, dir, weak, false, egui::FontId::proportional(12.5));
+                    put(cols.size, size, weak, true, egui::FontId::monospace(12.5));
+                    put(cols.date, date, weak, false, egui::FontId::proportional(12.5));
                     if resp.clicked() {
                         clicked = Some(i);
                     }
@@ -256,6 +319,15 @@ impl eframe::App for App {
                 }
             });
             self.scroll_y = out.state.clamped_offset().y;
+            if let Some(key) = sort_click {
+                // Same column again: ascending, descending, then back to relevance.
+                self.sort = match self.sort {
+                    Some((k, false)) if k == key => Some((key, true)),
+                    Some((k, true)) if k == key => None,
+                    _ => Some((key, false)),
+                };
+                self.search();
+            }
             if let Some(i) = clicked {
                 self.selected = Some(i);
                 if double {
@@ -267,6 +339,29 @@ impl eframe::App for App {
         self.frame_time = frame_start.elapsed();
         if self.ix.is_none() {
             ui.ctx().request_repaint_after(Duration::from_millis(500));
+        }
+    }
+}
+
+/// Column x-ranges inside a row: name 30 %, path takes the rest, then size and date.
+struct Cols {
+    total: f32,
+    name: (f32, f32),
+    path: (f32, f32),
+    size: (f32, f32),
+    date: (f32, f32),
+}
+
+impl Cols {
+    fn new(total: f32) -> Self {
+        let name_w = (total * 0.3).max(160.0);
+        let path_end = (total - SIZE_W - DATE_W).max(name_w + 80.0);
+        Cols {
+            total,
+            name: (0.0, name_w),
+            path: (name_w, path_end),
+            size: (path_end, path_end + SIZE_W),
+            date: (path_end + SIZE_W, path_end + SIZE_W + DATE_W),
         }
     }
 }

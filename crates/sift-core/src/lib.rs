@@ -22,6 +22,8 @@ struct Node {
     is_dir: bool,
     /// 0 when unknown (the MFT scan does not read sizes yet).
     size: u64,
+    /// Modified time in seconds since 1970; 0 when unknown (same MFT limit).
+    modified: u32,
 }
 
 /// How a root was indexed.
@@ -45,6 +47,17 @@ pub struct Hit<'a> {
     pub path: PathBuf,
     pub is_dir: bool,
     pub size: u64,
+    /// Seconds since 1970, 0 when unknown.
+    pub modified: u32,
+}
+
+/// What to order results by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SortKey {
+    Name,
+    Path,
+    Size,
+    Modified,
 }
 
 impl Index {
@@ -80,7 +93,7 @@ impl Index {
         &self.roots
     }
 
-    fn push(&mut self, root: u16, parent: u32, name: &str, is_dir: bool, size: u64) -> u32 {
+    fn push(&mut self, root: u16, parent: u32, name: &str, is_dir: bool, size: u64, modified: u32) -> u32 {
         let id = self.nodes.len() as u32;
         self.nodes.push(Node {
             parent,
@@ -89,6 +102,7 @@ impl Index {
             root,
             is_dir,
             size,
+            modified,
         });
         self.names.push_str(name);
         id
@@ -102,7 +116,7 @@ impl Index {
 
     fn add_items(&mut self, root_id: u16, parent: u32, items: Vec<Item>) {
         for it in items {
-            let id = self.push(root_id, parent, &it.name, it.is_dir, it.size);
+            let id = self.push(root_id, parent, &it.name, it.is_dir, it.size, it.modified);
             self.add_items(root_id, id, it.children);
         }
     }
@@ -115,7 +129,7 @@ impl Index {
             entries.iter().enumerate().map(|(i, e)| (e.frn, base + i as u32)).collect();
         for e in &entries {
             let parent = by_frn.get(&e.parent).copied().unwrap_or(ROOT);
-            self.push(root_id, parent, &e.name, e.is_dir, 0);
+            self.push(root_id, parent, &e.name, e.is_dir, 0, 0);
         }
     }
 
@@ -139,7 +153,25 @@ impl Index {
 
     pub fn hit(&self, id: u32) -> Hit<'_> {
         let n = &self.nodes[id as usize];
-        Hit { name: self.name(n), path: self.path(id), is_dir: n.is_dir, size: n.size }
+        Hit { name: self.name(n), path: self.path(id), is_dir: n.is_dir, size: n.size, modified: n.modified }
+    }
+
+    /// Order `hits` by `key`. The sort is stable, so equal keys keep the
+    /// relevance order from `search`.
+    pub fn sort(&self, hits: &mut [u32], key: SortKey, descending: bool) {
+        let node = |i: u32| &self.nodes[i as usize];
+        match key {
+            SortKey::Name => hits.par_sort_by(|&a, &b| {
+                let lname = |n: &Node| &self.lower[n.name_start as usize..(n.name_start + n.name_len) as usize];
+                lname(node(a)).cmp(lname(node(b)))
+            }),
+            SortKey::Path => hits.par_sort_by_cached_key(|&i| self.path(i)),
+            SortKey::Size => hits.par_sort_by_key(|&i| node(i).size),
+            SortKey::Modified => hits.par_sort_by_key(|&i| node(i).modified),
+        }
+        if descending {
+            hits.reverse();
+        }
     }
 
     /// Ids of entries whose name matches every whitespace-separated term.
@@ -284,6 +316,7 @@ struct Item {
     name: String,
     is_dir: bool,
     size: u64,
+    modified: u32,
     children: Vec<Item>,
 }
 
@@ -296,8 +329,19 @@ fn scan_dir(dir: &Path, skip: &[&Path]) -> Vec<Item> {
         .flatten()
         .filter_map(|e| {
             let is_dir = e.file_type().ok()?.is_dir();
-            let size = if is_dir { 0 } else { e.metadata().map_or(0, |m| m.len()) };
-            Some(Item { name: e.file_name().to_string_lossy().into_owned(), is_dir, size, children: Vec::new() })
+            let md = e.metadata().ok();
+            let size = if is_dir { 0 } else { md.as_ref().map_or(0, |m| m.len()) };
+            let modified = md
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_secs().min(u32::MAX as u64) as u32);
+            Some(Item {
+                name: e.file_name().to_string_lossy().into_owned(),
+                is_dir,
+                size,
+                modified,
+                children: Vec::new(),
+            })
         })
         .collect();
     items.par_iter_mut().filter(|i| i.is_dir).for_each(|i| {
@@ -378,8 +422,28 @@ mod tests {
         let h = ix.hit(hits[0]);
         assert_eq!(h.path, dir.join("Sub").join("Hello.TXT"));
         assert_eq!(h.size, 5);
+        assert!(h.modified > 0);
         assert_eq!(ix.search("*.txt sub", 10).len(), 0);
         assert_eq!(ix.search("*.txt", 10).len(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn sort_by_size_and_name() {
+        let dir = std::env::temp_dir().join(format!("sift-sort-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("b.txt"), b"1").unwrap();
+        std::fs::write(dir.join("A.txt"), b"123").unwrap();
+        std::fs::write(dir.join("c.txt"), b"12").unwrap();
+        let ix = Index::build(std::slice::from_ref(&dir));
+        let mut hits = ix.search("txt", 10);
+        let names = |h: &[u32]| h.iter().map(|&i| ix.hit(i).name.to_string()).collect::<Vec<_>>();
+        ix.sort(&mut hits, SortKey::Name, false);
+        assert_eq!(names(&hits), ["A.txt", "b.txt", "c.txt"]);
+        ix.sort(&mut hits, SortKey::Size, true);
+        assert_eq!(names(&hits), ["A.txt", "c.txt", "b.txt"]);
+        ix.sort(&mut hits, SortKey::Path, false);
+        assert_eq!(hits.len(), 3);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
