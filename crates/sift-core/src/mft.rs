@@ -29,7 +29,8 @@ pub fn is_volume_root(p: &Path) -> bool {
     s.len() == 3 && s.as_bytes()[1] == b':' && s.as_bytes()[2] == b'\\'
 }
 
-pub fn scan(root: &Path) -> std::io::Result<Vec<Entry>> {
+/// Entries plus a one-line note on how the `$MFT` read for sizes went.
+pub fn scan(root: &Path) -> std::io::Result<(Vec<Entry>, String)> {
     let letter = &root.as_os_str().to_string_lossy()[..2];
     let dev: Vec<u16> = format!("\\\\.\\{letter}").encode_utf16().chain([0]).collect();
     // SAFETY: plain Win32 calls; the handle is closed below on every path.
@@ -52,27 +53,26 @@ pub fn scan(root: &Path) -> std::io::Result<Vec<Entry>> {
     let mut entries = result?;
     // Names and parents are enough for search; sizes and times are a bonus.
     // If `$MFT` cannot be read, they stay 0.
-    if let Ok(meta) = read_meta(&letter[..1]) {
-        for e in &mut entries {
-            if !e.is_dir
-                && let Some(m) = meta.get(e.frn as usize)
-            {
-                e.size = m.0;
-                e.modified = m.1;
-            }
+    let mut meta = Vec::new();
+    let note = match read_meta(&letter[..1], &mut meta) {
+        Ok(()) => format!("$MFT: {} records, {} with size", meta.len(), meta.iter().filter(|m| m.0 > 0).count()),
+        Err(e) => format!("$MFT: no sizes, read stopped after {} records: {e}", meta.len()),
+    };
+    for e in &mut entries {
+        if let Some(m) = meta.get(e.frn as usize) {
             // Directories keep size 0 but get their time.
-            if e.is_dir
-                && let Some(m) = meta.get(e.frn as usize)
-            {
-                e.modified = m.1;
+            if !e.is_dir {
+                e.size = m.0;
             }
+            e.modified = m.1;
         }
     }
-    Ok(entries)
+    Ok((entries, note))
 }
 
-/// Read `$MFT` front to back and return `(size, modified)` per record number.
-fn read_meta(letter: &str) -> std::io::Result<Vec<(u64, u32)>> {
+/// Read `$MFT` front to back and push `(size, modified)` per record number
+/// into `out`. On an error `out` keeps what was read so far.
+fn read_meta(letter: &str, out: &mut Vec<(u64, u32)>) -> std::io::Result<()> {
     use std::io::{Read, Seek};
     use std::os::windows::fs::OpenOptionsExt;
     const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
@@ -88,7 +88,6 @@ fn read_meta(letter: &str) -> std::io::Result<Vec<(u64, u32)>> {
         return Err(std::io::Error::other("unexpected $MFT layout"));
     }
     f.rewind()?;
-    let mut out = Vec::new();
     let mut buf = vec![0u8; rec * 4096];
     loop {
         let mut filled = 0;
@@ -103,7 +102,7 @@ fn read_meta(letter: &str) -> std::io::Result<Vec<(u64, u32)>> {
             out.push(parse_record(r).unwrap_or((0, 0)));
         }
         if filled < buf.len() {
-            return Ok(out);
+            return Ok(());
         }
     }
 }

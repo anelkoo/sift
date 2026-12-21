@@ -40,6 +40,8 @@ pub struct Index {
     /// ASCII-lowercased copy of `names`, same byte offsets.
     lower: String,
     roots: Vec<(PathBuf, Method)>,
+    /// How each root's scan went, for diagnostics.
+    notes: Vec<String>,
     /// Per node: its own size for a file, the sum of everything below for a folder.
     totals: Vec<u64>,
     /// Children of node `i` are `kids[kids_start[i]..kids_start[i + 1]]`.
@@ -83,8 +85,9 @@ impl Index {
             let id = ix.roots.len() as u16;
             #[cfg(windows)]
             if mft::is_volume_root(root)
-                && let Ok(entries) = mft::scan(root)
+                && let Ok((entries, note)) = mft::scan(root)
             {
+                ix.notes.push(format!("{}: {note}", root.display()));
                 ix.add_mft(id, entries);
                 ix.roots.push((root.clone(), Method::Mft));
                 continue;
@@ -228,6 +231,10 @@ impl Index {
     /// Entries with a known size (files only; the MFT path needs admin rights for them).
     pub fn sized(&self) -> usize {
         self.nodes.iter().filter(|n| n.size > 0).count()
+    }
+
+    pub fn notes(&self) -> &[String] {
+        &self.notes
     }
 
     pub fn roots(&self) -> &[(PathBuf, Method)] {
