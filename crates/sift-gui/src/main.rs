@@ -2,6 +2,7 @@
 
 use eframe::egui;
 use sift_core::{Index, SortKey};
+use std::collections::HashSet;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
@@ -39,6 +40,8 @@ struct App {
     result_rx: Option<mpsc::Receiver<(u64, Vec<u32>, Duration)>>,
     sent: u64,
     sort: Sort,
+    mode: Mode,
+    disk: Disk,
     started: Instant,
     index_time: Duration,
     query: String,
@@ -64,6 +67,8 @@ impl App {
             result_rx: None,
             sent: 0,
             sort: None,
+            mode: Mode::Search,
+            disk: Disk::default(),
             started: Instant::now(),
             index_time: Duration::ZERO,
             query: String::new(),
@@ -143,7 +148,11 @@ impl eframe::App for App {
         }
 
         // Keyboard: arrows move the selection, Enter reveals, Esc clears.
+        let search_mode = self.mode == Mode::Search;
         let (down, up, enter, esc, page) = ui.input(|i| {
+            if !search_mode {
+                return (false, false, false, false, 0);
+            }
             (
                 i.key_pressed(egui::Key::ArrowDown),
                 i.key_pressed(egui::Key::ArrowUp),
@@ -172,6 +181,15 @@ impl eframe::App for App {
 
         egui::Panel::top("search").show(ui, |ui| {
             ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.mode, Mode::Search, "Search");
+                ui.selectable_value(&mut self.mode, Mode::Disk, "Disk usage");
+            });
+            if self.mode == Mode::Disk {
+                ui.add_space(6.0);
+                return;
+            }
+            ui.add_space(6.0);
             let edit = egui::TextEdit::singleline(&mut self.query)
                 .hint_text("Search files and folders")
                 .desired_width(f32::INFINITY)
@@ -212,6 +230,15 @@ impl eframe::App for App {
         });
 
         egui::CentralPanel::default().show(ui, |ui| {
+            if self.mode == Mode::Disk {
+                match self.ix.clone() {
+                    Some(ix) => self.disk.show(ui, &ix),
+                    None => {
+                        ui.centered_and_justified(|ui| ui.spinner());
+                    }
+                }
+                return;
+            }
             let Some(ix) = &self.ix else {
                 ui.centered_and_justified(|ui| ui.spinner());
                 return;
@@ -362,6 +389,154 @@ impl Cols {
             path: (name_w, path_end),
             size: (path_end, path_end + SIZE_W),
             date: (path_end + SIZE_W, path_end + SIZE_W + DATE_W),
+        }
+    }
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum Mode {
+    Search,
+    Disk,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Key {
+    Root(u16),
+    Node(u32),
+}
+
+struct Row {
+    key: Key,
+    depth: usize,
+    /// Total of the parent folder, for the bar and the percentage.
+    parent_total: u64,
+}
+
+/// Folder tree sorted by size, expanded by click.
+#[derive(Default)]
+struct Disk {
+    expanded: HashSet<Key>,
+    rows: Vec<Row>,
+    built: bool,
+    selected: Option<usize>,
+}
+
+impl Disk {
+    fn rebuild(&mut self, ix: &Index) {
+        self.rows.clear();
+        for r in 0..ix.roots().len() as u16 {
+            let total = ix.root_total(r);
+            self.rows.push(Row { key: Key::Root(r), depth: 0, parent_total: total });
+            self.add_children(ix, Key::Root(r), 0, total);
+        }
+        self.built = true;
+    }
+
+    fn add_children(&mut self, ix: &Index, key: Key, depth: usize, total: u64) {
+        if !self.expanded.contains(&key) {
+            return;
+        }
+        let kids = match key {
+            Key::Root(r) => ix.top_by_size(r),
+            Key::Node(i) => ix.children_by_size(i),
+        };
+        for k in kids {
+            self.rows.push(Row { key: Key::Node(k), depth: depth + 1, parent_total: total });
+            self.add_children(ix, Key::Node(k), depth + 1, ix.info(k).total);
+        }
+    }
+
+    fn show(&mut self, ui: &mut egui::Ui, ix: &Index) {
+        if !self.built {
+            // Open the drives so the first view already shows something.
+            for r in 0..ix.roots().len() as u16 {
+                self.expanded.insert(Key::Root(r));
+            }
+            self.rebuild(ix);
+        }
+        let (bar_w, size_w, pct_w) = (160.0, SIZE_W, 60.0);
+        let mut toggle = None;
+        let mut reveal = None;
+        egui::ScrollArea::vertical().auto_shrink(false).show_rows(ui, ROW_H, self.rows.len(), |ui, range| {
+            for i in range {
+                let row = &self.rows[i];
+                let (rect, resp) =
+                    ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW_H), egui::Sense::click());
+                let (name, total, has_kids, path) = match row.key {
+                    Key::Root(r) => {
+                        let root = &ix.roots()[r as usize].0;
+                        (root.display().to_string(), ix.root_total(r), true, root.clone())
+                    }
+                    Key::Node(id) => {
+                        let info = ix.info(id);
+                        let name = if info.is_dir { format!("{}\\", info.name) } else { info.name.to_string() };
+                        (name, info.total, ix.has_children(id), ix.path(id))
+                    }
+                };
+                let v = ui.visuals();
+                if self.selected == Some(i) {
+                    ui.painter().rect_filled(rect, 4.0, v.selection.bg_fill);
+                } else if resp.hovered() {
+                    ui.painter().rect_filled(rect, 4.0, v.widgets.hovered.weak_bg_fill);
+                }
+                let (text, weak) = (v.text_color(), v.weak_text_color());
+                let accent = v.selection.bg_fill;
+                let frac = if row.parent_total > 0 { total as f32 / row.parent_total as f32 } else { 0.0 };
+                let bar_x = rect.right() - size_w - pct_w - bar_w - 8.0;
+                let p = ui.painter();
+                let bar = egui::Rect::from_min_size(
+                    egui::pos2(bar_x, rect.top() + 6.0),
+                    egui::vec2(bar_w * frac.clamp(0.0, 1.0), ROW_H - 12.0),
+                );
+                p.rect_filled(bar, 2.0, accent);
+                let arrow = match (has_kids, self.expanded.contains(&row.key)) {
+                    (false, _) => "  ",
+                    (true, true) => "▾ ",
+                    (true, false) => "▸ ",
+                };
+                let name_clip = egui::Rect::from_min_max(rect.min, egui::pos2(bar_x - 8.0, rect.bottom()));
+                p.with_clip_rect(name_clip).text(
+                    egui::pos2(rect.left() + 8.0 + row.depth as f32 * 16.0, rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    format!("{arrow}{name}"),
+                    egui::FontId::proportional(14.0),
+                    text,
+                );
+                p.text(
+                    egui::pos2(rect.right() - pct_w - 8.0, rect.center().y),
+                    egui::Align2::RIGHT_CENTER,
+                    sift_core::human_size(total),
+                    egui::FontId::monospace(12.5),
+                    weak,
+                );
+                p.text(
+                    egui::pos2(rect.right() - 8.0, rect.center().y),
+                    egui::Align2::RIGHT_CENTER,
+                    format!("{:.0} %", frac * 100.0),
+                    egui::FontId::monospace(12.5),
+                    weak,
+                );
+                if resp.clicked() {
+                    self.selected = Some(i);
+                    if has_kids {
+                        toggle = Some(row.key);
+                    }
+                }
+                if resp.double_clicked() {
+                    reveal = Some(path);
+                }
+            }
+        });
+        if let Some(path) = reveal {
+            sift_core::reveal(&path);
+        }
+        if let Some(key) = toggle
+            && !self.expanded.remove(&key)
+        {
+            self.expanded.insert(key);
+        }
+        if toggle.is_some() {
+            self.rebuild(ix);
         }
     }
 }

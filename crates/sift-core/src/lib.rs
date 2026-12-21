@@ -40,6 +40,21 @@ pub struct Index {
     /// ASCII-lowercased copy of `names`, same byte offsets.
     lower: String,
     roots: Vec<(PathBuf, Method)>,
+    /// Per node: its own size for a file, the sum of everything below for a folder.
+    totals: Vec<u64>,
+    /// Children of node `i` are `kids[kids_start[i]..kids_start[i + 1]]`.
+    kids_start: Vec<u32>,
+    kids: Vec<u32>,
+    /// Nodes that sit directly in a root.
+    tops: Vec<u32>,
+}
+
+/// What the disk view shows for one entry.
+pub struct Info<'a> {
+    pub name: &'a str,
+    pub is_dir: bool,
+    pub total: u64,
+    pub modified: u32,
 }
 
 pub struct Hit<'a> {
@@ -78,7 +93,87 @@ impl Index {
             ix.roots.push((root.clone(), Method::Walk));
         }
         ix.lower = ix.names.to_ascii_lowercase();
+        ix.link();
         ix
+    }
+
+    /// Folder sizes and child lists, computed once after the scan.
+    fn link(&mut self) {
+        let n = self.nodes.len();
+        let is_top = |i: usize, p: u32| p == ROOT || p as usize == i;
+        let mut totals: Vec<u64> = self.nodes.iter().map(|n| if n.is_dir { 0 } else { n.size }).collect();
+        let mut counts = vec![0u32; n + 1];
+        for (i, node) in self.nodes.iter().enumerate() {
+            if !is_top(i, node.parent) {
+                counts[node.parent as usize + 1] += 1;
+            }
+            let size = if node.is_dir { 0 } else { node.size };
+            if size == 0 {
+                continue;
+            }
+            // Add to every folder above. The depth cap and the self-parent check stop corrupt cycles.
+            let (mut cur, mut depth) = (node.parent, 0);
+            while cur != ROOT && cur as usize != i && depth < 4096 {
+                totals[cur as usize] += size;
+                let next = self.nodes[cur as usize].parent;
+                if next == cur {
+                    break;
+                }
+                cur = next;
+                depth += 1;
+            }
+        }
+        for i in 0..n {
+            counts[i + 1] += counts[i];
+        }
+        let mut fill = counts.clone();
+        let mut kids = vec![0u32; counts[n] as usize];
+        let mut tops = Vec::new();
+        for (i, node) in self.nodes.iter().enumerate() {
+            if is_top(i, node.parent) {
+                tops.push(i as u32);
+            } else {
+                let slot = &mut fill[node.parent as usize];
+                kids[*slot as usize] = i as u32;
+                *slot += 1;
+            }
+        }
+        self.totals = totals;
+        self.kids_start = counts;
+        self.kids = kids;
+        self.tops = tops;
+    }
+
+    pub fn info(&self, id: u32) -> Info<'_> {
+        let n = &self.nodes[id as usize];
+        Info { name: self.name(n), is_dir: n.is_dir, total: self.totals[id as usize], modified: n.modified }
+    }
+
+    pub fn has_children(&self, id: u32) -> bool {
+        self.kids_start[id as usize] != self.kids_start[id as usize + 1]
+    }
+
+    /// Children of `id`, biggest first.
+    pub fn children_by_size(&self, id: u32) -> Vec<u32> {
+        let (a, b) = (self.kids_start[id as usize] as usize, self.kids_start[id as usize + 1] as usize);
+        self.sorted_by_total(&self.kids[a..b])
+    }
+
+    /// Entries directly in root number `root`, biggest first.
+    pub fn top_by_size(&self, root: u16) -> Vec<u32> {
+        let own: Vec<u32> = self.tops.iter().copied().filter(|&i| self.nodes[i as usize].root == root).collect();
+        self.sorted_by_total(&own)
+    }
+
+    /// Total size of everything in root number `root`.
+    pub fn root_total(&self, root: u16) -> u64 {
+        self.tops.iter().filter(|&&i| self.nodes[i as usize].root == root).map(|&i| self.totals[i as usize]).sum()
+    }
+
+    fn sorted_by_total(&self, ids: &[u32]) -> Vec<u32> {
+        let mut v = ids.to_vec();
+        v.par_sort_by_key(|&i| std::cmp::Reverse(self.totals[i as usize]));
+        v
     }
 
     pub fn len(&self) -> usize {
@@ -430,6 +525,23 @@ mod tests {
         assert!(h.modified > 0);
         assert_eq!(ix.search("*.txt sub", 10).len(), 0);
         assert_eq!(ix.search("*.txt", 10).len(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn folder_totals() {
+        let dir = std::env::temp_dir().join(format!("sift-total-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("a").join("b")).unwrap();
+        std::fs::write(dir.join("a").join("f1"), [0u8; 10]).unwrap();
+        std::fs::write(dir.join("a").join("b").join("f2"), [0u8; 5]).unwrap();
+        std::fs::write(dir.join("g"), [0u8; 100]).unwrap();
+        let ix = Index::build(std::slice::from_ref(&dir));
+        assert_eq!(ix.root_total(0), 115);
+        let top: Vec<_> = ix.top_by_size(0).iter().map(|&i| (ix.info(i).name.to_string(), ix.info(i).total)).collect();
+        assert_eq!(top, [("g".to_string(), 100), ("a".to_string(), 15)]);
+        let a = ix.search("a", 10).into_iter().find(|&i| ix.info(i).name == "a").unwrap();
+        let kids: Vec<_> = ix.children_by_size(a).iter().map(|&i| ix.info(i).total).collect();
+        assert_eq!(kids, [10, 5]);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

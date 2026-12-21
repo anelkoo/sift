@@ -85,7 +85,7 @@ Current layout: `crates/sift-core` (index and search) and `crates/sift` (CLI + T
 - Live updates: USN journal on Windows, `inotify` on Linux.
 
 ### Milestone 3: disk usage view
-- Tree view of folders sorted by size, with a bar per row.
+- [x] Tree view of folders sorted by size, with a bar per row (tab "Disk usage"; click opens a folder, double-click shows it in the file manager). Folder sizes are summed once after the scan.
 - Treemap view (squarified).
 - Size vs. allocated size (compressed and sparse files, hard links counted once).
 - Top lists: biggest files, biggest folders, by extension.
