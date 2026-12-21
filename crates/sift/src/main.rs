@@ -47,7 +47,7 @@ fn main() -> anyhow::Result<()> {
             for (root, method) in ix.roots() {
                 println!("{}  {:?}", root.display(), method);
             }
-            println!("{} entries in {:.2?}", ix.len(), t.elapsed());
+            println!("{} entries ({} with size) in {:.2?}", ix.len(), ix.sized(), t.elapsed());
         }
         Cmd::Tui => tui::run(roots)?,
     }

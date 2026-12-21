@@ -69,6 +69,8 @@ Start with A. Move to B in milestone 4.
 - [x] CI on Windows and Ubuntu (build, test, clippy).
 - [x] Linux roots from `/proc/self/mountinfo` (disk filesystems only, nested mounts walked once); reveal through the FileManager1 D-Bus call.
 - [ ] Real run on a Linux machine.
+- [x] MFT scan reads size and modified time from `$MFT` records (code and parser tests done).
+- [ ] Run `sift stats` as admin on `C:` and check that most files have a size; compare the time with the 4.29 s from before.
 - [ ] Find out why the walk sees about 3.43 million entries on `C:` and the MFT about 3.19 million.
 
 Current layout: `crates/sift-core` (index and search) and `crates/sift` (CLI + TUI binary). The split into more crates below happens when the code needs it.
@@ -78,7 +80,7 @@ Current layout: `crates/sift-core` (index and search) and `crates/sift` (CLI + T
 - [x] Keyboard: arrows and Page Up/Down move, Enter or double-click shows the file in Explorer, Esc clears.
 - [x] Run the search off the UI thread (search thread, newest query wins, stale results dropped).
 - [ ] GUI on Linux: X11 and Wayland, check scaling and fonts.
-- [x] Columns: name, path, size, modified. Click a header to sort: ascending, descending, back to relevance. Sizes and dates are empty for MFT-indexed drives until the MFT scan reads them.
+- [x] Columns: name, path, size, modified. Click a header to sort: ascending, descending, back to relevance.
 - Open, open folder, copy path, delete to Recycle Bin / freedesktop Trash.
 - Live updates: USN journal on Windows, `inotify` on Linux.
 

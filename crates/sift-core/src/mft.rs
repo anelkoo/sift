@@ -14,6 +14,10 @@ pub struct Entry {
     pub parent: u64,
     pub name: String,
     pub is_dir: bool,
+    /// Bytes of the unnamed data stream; 0 when unknown.
+    pub size: u64,
+    /// Seconds since 1970; 0 when unknown.
+    pub modified: u32,
 }
 
 /// File reference numbers carry a 16-bit sequence number in the top bits.
@@ -45,7 +49,128 @@ pub fn scan(root: &Path) -> std::io::Result<Vec<Entry>> {
     }
     let result = enumerate(h);
     unsafe { CloseHandle(h) };
-    result
+    let mut entries = result?;
+    // Names and parents are enough for search; sizes and times are a bonus.
+    // If `$MFT` cannot be read, they stay 0.
+    if let Ok(meta) = read_meta(&letter[..1]) {
+        for e in &mut entries {
+            if !e.is_dir
+                && let Some(m) = meta.get(e.frn as usize)
+            {
+                e.size = m.0;
+                e.modified = m.1;
+            }
+            // Directories keep size 0 but get their time.
+            if e.is_dir
+                && let Some(m) = meta.get(e.frn as usize)
+            {
+                e.modified = m.1;
+            }
+        }
+    }
+    Ok(entries)
+}
+
+/// Read `$MFT` front to back and return `(size, modified)` per record number.
+fn read_meta(letter: &str) -> std::io::Result<Vec<(u64, u32)>> {
+    use std::io::{Read, Seek};
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    let mut f = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(7)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(format!("\\\\.\\{letter}:\\$MFT"))?;
+    let mut head = [0u8; 64];
+    f.read_exact(&mut head)?;
+    let rec = u32::from_le_bytes(head[0x1C..0x20].try_into().unwrap()) as usize;
+    if &head[..4] != b"FILE" || !(256..=65536).contains(&rec) || !rec.is_power_of_two() {
+        return Err(std::io::Error::other("unexpected $MFT layout"));
+    }
+    f.rewind()?;
+    let mut out = Vec::new();
+    let mut buf = vec![0u8; rec * 4096];
+    loop {
+        let mut filled = 0;
+        while filled < buf.len() {
+            let n = f.read(&mut buf[filled..])?;
+            if n == 0 {
+                break;
+            }
+            filled += n;
+        }
+        for r in buf[..filled].chunks_exact_mut(rec) {
+            out.push(parse_record(r).unwrap_or((0, 0)));
+        }
+        if filled < buf.len() {
+            return Ok(out);
+        }
+    }
+}
+
+/// Seconds since 1970 from a Windows FILETIME (100 ns ticks since 1601).
+fn filetime_secs(ft: u64) -> u32 {
+    (ft / 10_000_000).saturating_sub(11_644_473_600).min(u32::MAX as u64) as u32
+}
+
+/// `(size, modified)` of one `$MFT` file record, or `None` for records that
+/// are free, torn, or extension records. Files whose attributes spill into an
+/// extension record (attribute list) may show size 0.
+fn parse_record(rec: &mut [u8]) -> Option<(u64, u32)> {
+    let u16_at = |b: &[u8], o: usize| u16::from_le_bytes(b[o..o + 2].try_into().unwrap());
+    let u32_at = |b: &[u8], o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+    let u64_at = |b: &[u8], o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
+    let len = rec.len();
+    if len < 0x30 || &rec[..4] != b"FILE" || u16_at(rec, 0x16) & 1 == 0 || u64_at(rec, 0x20) != 0 {
+        return None;
+    }
+    // Undo the fixups: the last two bytes of every 512-byte sector hold a check value.
+    let (usa, cnt) = (u16_at(rec, 4) as usize, u16_at(rec, 6) as usize);
+    if usa + cnt * 2 > len {
+        return None;
+    }
+    for i in 1..cnt {
+        let end = i * 512;
+        if end > len {
+            break;
+        }
+        if rec[end - 2..end] != rec[usa..usa + 2] {
+            return None;
+        }
+        rec[end - 2] = rec[usa + 2 * i];
+        rec[end - 1] = rec[usa + 2 * i + 1];
+    }
+    let (mut size, mut modified, mut have_size) = (0u64, 0u32, false);
+    let mut off = u16_at(rec, 0x14) as usize;
+    while off + 8 <= len {
+        let ty = u32_at(rec, off);
+        let alen = u32_at(rec, off + 4) as usize;
+        if ty == 0xFFFF_FFFF || alen == 0 || off + alen > len {
+            break;
+        }
+        let resident = rec[off + 8] == 0;
+        match ty {
+            0x10 if resident => {
+                let v = off + u16_at(rec, off + 0x14) as usize;
+                if v + 16 <= len {
+                    modified = filetime_secs(u64_at(rec, v + 8));
+                }
+            }
+            0x80 if rec[off + 9] == 0 && !have_size => {
+                have_size = true;
+                size = if resident && off + 0x14 <= len {
+                    u32_at(rec, off + 0x10) as u64
+                } else if !resident && off + 0x38 <= len {
+                    u64_at(rec, off + 0x30)
+                } else {
+                    0
+                };
+            }
+            _ => {}
+        }
+        off += alen;
+    }
+    Some((size, modified))
 }
 
 fn enumerate(h: windows_sys::Win32::Foundation::HANDLE) -> std::io::Result<Vec<Entry>> {
@@ -102,9 +227,71 @@ fn enumerate(h: windows_sys::Win32::Foundation::HANDLE) -> std::io::Result<Vec<E
                     parent,
                     name: String::from_utf16_lossy(&name),
                     is_dir: attrs & FILE_ATTRIBUTE_DIRECTORY != 0,
+                    size: 0,
+                    modified: 0,
                 });
             }
             off += len;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A 1024-byte record with a $STANDARD_INFORMATION and a resident or
+    /// non-resident unnamed $DATA attribute.
+    fn record(resident: bool, size: u64, ft: u64) -> Vec<u8> {
+        let mut r = vec![0u8; 1024];
+        r[..4].copy_from_slice(b"FILE");
+        r[4..6].copy_from_slice(&0x30u16.to_le_bytes()); // fixup array offset
+        r[6..8].copy_from_slice(&3u16.to_le_bytes()); // check value + 2 sectors
+        r[0x14..0x16].copy_from_slice(&0x38u16.to_le_bytes());
+        r[0x16..0x18].copy_from_slice(&1u16.to_le_bytes()); // in use
+        // $STANDARD_INFORMATION: header 0x18, value 0x30.
+        let a = 0x38;
+        r[a..a + 4].copy_from_slice(&0x10u32.to_le_bytes());
+        r[a + 4..a + 8].copy_from_slice(&0x48u32.to_le_bytes());
+        r[a + 0x10..a + 0x14].copy_from_slice(&0x30u32.to_le_bytes());
+        r[a + 0x14..a + 0x16].copy_from_slice(&0x18u16.to_le_bytes());
+        r[a + 0x18 + 8..a + 0x18 + 16].copy_from_slice(&ft.to_le_bytes());
+        // $DATA.
+        let d = a + 0x48;
+        r[d..d + 4].copy_from_slice(&0x80u32.to_le_bytes());
+        r[d + 4..d + 8].copy_from_slice(&0x50u32.to_le_bytes());
+        if resident {
+            r[d + 0x10..d + 0x14].copy_from_slice(&(size as u32).to_le_bytes());
+            r[d + 0x14..d + 0x16].copy_from_slice(&0x18u16.to_le_bytes());
+        } else {
+            r[d + 8] = 1;
+            r[d + 0x30..d + 0x38].copy_from_slice(&size.to_le_bytes());
+        }
+        let end = d + 0x50;
+        r[end..end + 4].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        // Fixups: check value 0xAAAA, real bytes of the two sector ends = 0.
+        r[0x30..0x32].copy_from_slice(&0xAAAAu16.to_le_bytes());
+        r[510..512].copy_from_slice(&0xAAAAu16.to_le_bytes());
+        r[1022..1024].copy_from_slice(&0xAAAAu16.to_le_bytes());
+        r
+    }
+
+    // 2024-01-01 00:00:00 UTC.
+    const FT: u64 = (1_704_067_200 + 11_644_473_600) * 10_000_000;
+
+    #[test]
+    fn parses_resident_and_nonresident() {
+        assert_eq!(parse_record(&mut record(true, 123, FT)), Some((123, 1_704_067_200)));
+        assert_eq!(parse_record(&mut record(false, 5_000_000_000, FT)), Some((5_000_000_000, 1_704_067_200)));
+    }
+
+    #[test]
+    fn rejects_free_and_torn_records() {
+        let mut free = record(true, 1, FT);
+        free[0x16] = 0;
+        assert_eq!(parse_record(&mut free), None);
+        let mut torn = record(true, 1, FT);
+        torn[511] = 0x11;
+        assert_eq!(parse_record(&mut torn), None);
     }
 }

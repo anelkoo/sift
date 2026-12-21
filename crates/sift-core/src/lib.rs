@@ -89,6 +89,11 @@ impl Index {
         self.nodes.is_empty()
     }
 
+    /// Entries with a known size (files only; the MFT path needs admin rights for them).
+    pub fn sized(&self) -> usize {
+        self.nodes.iter().filter(|n| n.size > 0).count()
+    }
+
     pub fn roots(&self) -> &[(PathBuf, Method)] {
         &self.roots
     }
@@ -129,7 +134,7 @@ impl Index {
             entries.iter().enumerate().map(|(i, e)| (e.frn, base + i as u32)).collect();
         for e in &entries {
             let parent = by_frn.get(&e.parent).copied().unwrap_or(ROOT);
-            self.push(root_id, parent, &e.name, e.is_dir, 0, 0);
+            self.push(root_id, parent, &e.name, e.is_dir, e.size, e.modified);
         }
     }
 
