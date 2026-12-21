@@ -70,41 +70,127 @@ pub fn scan(root: &Path) -> std::io::Result<(Vec<Entry>, String)> {
     Ok((entries, note))
 }
 
-/// Read `$MFT` front to back and push `(size, modified)` per record number
-/// into `out`. On an error `out` keeps what was read so far.
+/// Read the `$MFT` straight from the raw volume and push `(size, modified)`
+/// per record number into `out`. The `$MFT` file itself cannot be opened (access
+/// denied, even as admin), so the boot sector gives the location of record 0,
+/// whose `$DATA` run list gives the rest. On an error `out` keeps what was read.
 fn read_meta(letter: &str, out: &mut Vec<(u64, u32)>) -> std::io::Result<()> {
-    use std::io::{Read, Seek};
+    use std::io::{Read, Seek, SeekFrom};
     use std::os::windows::fs::OpenOptionsExt;
-    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-    let mut f = std::fs::OpenOptions::new()
-        .read(true)
-        .share_mode(7)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-        .open(format!("\\\\.\\{letter}:\\$MFT"))?;
-    let mut head = [0u8; 64];
-    f.read_exact(&mut head)?;
-    let rec = u32::from_le_bytes(head[0x1C..0x20].try_into().unwrap()) as usize;
-    if &head[..4] != b"FILE" || !(256..=65536).contains(&rec) || !rec.is_power_of_two() {
-        return Err(std::io::Error::other("unexpected $MFT layout"));
+    let bad = |m: &str| std::io::Error::other(m.to_string());
+    let mut f = std::fs::OpenOptions::new().read(true).share_mode(7).open(format!("\\\\.\\{letter}:"))?;
+    // Read 4096 bytes: the boot sector is one sector, and this is aligned for 512 and 4096 byte sectors.
+    let mut boot = vec![0u8; 4096];
+    f.read_exact(&mut boot)?;
+    if &boot[3..7] != b"NTFS" {
+        return Err(bad("not an NTFS boot sector"));
     }
-    f.rewind()?;
-    let mut buf = vec![0u8; rec * 4096];
-    loop {
-        let mut filled = 0;
-        while filled < buf.len() {
-            let n = f.read(&mut buf[filled..])?;
-            if n == 0 {
-                break;
+    let bpc = u16::from_le_bytes(boot[0x0B..0x0D].try_into().unwrap()) as usize * boot[0x0D] as usize;
+    let mft_lcn = u64::from_le_bytes(boot[0x30..0x38].try_into().unwrap());
+    let cpr = boot[0x40] as i8;
+    let rec = if cpr > 0 { cpr as usize * bpc } else { 1usize << (-(cpr as i32)) };
+    if bpc == 0 || bpc > 65536 || !rec.is_power_of_two() || !(256..=65536).contains(&rec) {
+        return Err(bad("unexpected NTFS geometry"));
+    }
+
+    // Record 0 describes the $MFT itself.
+    f.seek(SeekFrom::Start(mft_lcn * bpc as u64))?;
+    let mut first = vec![0u8; rec.max(bpc)];
+    f.read_exact(&mut first)?;
+    let (runs, data_len) = mft_extents(&mut first[..rec]).ok_or_else(|| bad("cannot read the $MFT run list"))?;
+
+    let mut remaining = data_len;
+    let mut buf = vec![0u8; 4 << 20];
+    for (lcn, clusters) in runs {
+        let (mut pos, end) = (lcn * bpc as u64, (lcn + clusters) * bpc as u64);
+        while pos < end && remaining > 0 {
+            let n = ((end - pos) as usize).min(buf.len());
+            f.seek(SeekFrom::Start(pos))?;
+            f.read_exact(&mut buf[..n])?;
+            for r in buf[..n].chunks_exact_mut(rec) {
+                if remaining < rec as u64 {
+                    return Ok(());
+                }
+                remaining -= rec as u64;
+                out.push(parse_record(r).unwrap_or((0, 0)));
             }
-            filled += n;
-        }
-        for r in buf[..filled].chunks_exact_mut(rec) {
-            out.push(parse_record(r).unwrap_or((0, 0)));
-        }
-        if filled < buf.len() {
-            return Ok(());
+            pos += n as u64;
         }
     }
+    Ok(())
+}
+
+/// Undo the fixups: the last two bytes of every 512-byte sector hold a check
+/// value, the real bytes sit in the update sequence array. False for a torn record.
+fn fix_up(rec: &mut [u8]) -> bool {
+    let (usa, cnt) = (
+        u16::from_le_bytes(rec[4..6].try_into().unwrap()) as usize,
+        u16::from_le_bytes(rec[6..8].try_into().unwrap()) as usize,
+    );
+    if usa + cnt * 2 > rec.len() {
+        return false;
+    }
+    for i in 1..cnt {
+        let end = i * 512;
+        if end > rec.len() {
+            break;
+        }
+        if rec[end - 2..end] != rec[usa..usa + 2] {
+            return false;
+        }
+        rec[end - 2] = rec[usa + 2 * i];
+        rec[end - 1] = rec[usa + 2 * i + 1];
+    }
+    true
+}
+
+/// Run list of the `$MFT`'s own `$DATA` from record 0: `(first cluster, cluster count)` per
+/// extent, and the data length in bytes.
+fn mft_extents(rec: &mut [u8]) -> Option<(Vec<(u64, u64)>, u64)> {
+    if rec.len() < 0x30 || &rec[..4] != b"FILE" || !fix_up(rec) {
+        return None;
+    }
+    let mut off = u16::from_le_bytes(rec[0x14..0x16].try_into().unwrap()) as usize;
+    while off + 8 <= rec.len() {
+        let ty = u32::from_le_bytes(rec[off..off + 4].try_into().unwrap());
+        let alen = u32::from_le_bytes(rec[off + 4..off + 8].try_into().unwrap()) as usize;
+        if ty == 0xFFFF_FFFF || alen == 0 || off + alen > rec.len() {
+            return None;
+        }
+        if ty == 0x80 && rec[off + 8] == 1 && rec[off + 9] == 0 {
+            let run_off = u16::from_le_bytes(rec[off + 0x20..off + 0x22].try_into().unwrap()) as usize;
+            let len = u64::from_le_bytes(rec[off + 0x30..off + 0x38].try_into().unwrap());
+            return Some((parse_runs(&rec[off + run_off..off + alen]), len));
+        }
+        off += alen;
+    }
+    None
+}
+
+/// NTFS run list: a header byte (low nibble: bytes of the length, high nibble: bytes
+/// of the signed offset from the previous run), then length and offset. 0 ends it.
+/// Runs without an offset are sparse and left out.
+fn parse_runs(b: &[u8]) -> Vec<(u64, u64)> {
+    let (mut runs, mut i, mut lcn) = (Vec::new(), 0, 0i64);
+    while i < b.len() && b[i] != 0 {
+        let (ln, on) = ((b[i] & 0xF) as usize, (b[i] >> 4) as usize);
+        i += 1;
+        if ln == 0 || ln > 8 || on > 8 || i + ln + on > b.len() {
+            break;
+        }
+        let len = b[i..i + ln].iter().rev().fold(0u64, |a, &x| a << 8 | x as u64);
+        i += ln;
+        if on > 0 {
+            let mut d = b[i..i + on].iter().rev().fold(0i64, |a, &x| a << 8 | x as i64);
+            if b[i + on - 1] & 0x80 != 0 && on < 8 {
+                d -= 1i64 << (8 * on); // sign-extend
+            }
+            lcn += d;
+            runs.push((lcn as u64, len));
+        }
+        i += on;
+    }
+    runs
 }
 
 /// Seconds since 1970 from a Windows FILETIME (100 ns ticks since 1601).
@@ -123,21 +209,8 @@ fn parse_record(rec: &mut [u8]) -> Option<(u64, u32)> {
     if len < 0x30 || &rec[..4] != b"FILE" || u16_at(rec, 0x16) & 1 == 0 || u64_at(rec, 0x20) != 0 {
         return None;
     }
-    // Undo the fixups: the last two bytes of every 512-byte sector hold a check value.
-    let (usa, cnt) = (u16_at(rec, 4) as usize, u16_at(rec, 6) as usize);
-    if usa + cnt * 2 > len {
+    if !fix_up(rec) {
         return None;
-    }
-    for i in 1..cnt {
-        let end = i * 512;
-        if end > len {
-            break;
-        }
-        if rec[end - 2..end] != rec[usa..usa + 2] {
-            return None;
-        }
-        rec[end - 2] = rec[usa + 2 * i];
-        rec[end - 1] = rec[usa + 2 * i + 1];
     }
     let (mut size, mut modified, mut have_size) = (0u64, 0u32, false);
     let mut off = u16_at(rec, 0x14) as usize;
@@ -282,6 +355,13 @@ mod tests {
     fn parses_resident_and_nonresident() {
         assert_eq!(parse_record(&mut record(true, 123, FT)), Some((123, 1_704_067_200)));
         assert_eq!(parse_record(&mut record(false, 5_000_000_000, FT)), Some((5_000_000_000, 1_704_067_200)));
+    }
+
+    #[test]
+    fn run_list() {
+        // 0x18 clusters at 0x1234, then 5 clusters 2 before that, then a sparse run (ignored).
+        let b = [0x21, 0x18, 0x34, 0x12, 0x11, 0x05, 0xFE, 0x01, 0x07, 0x00];
+        assert_eq!(parse_runs(&b), [(0x1234, 0x18), (0x1232, 5)]);
     }
 
     #[test]
