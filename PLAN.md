@@ -81,7 +81,9 @@ Current layout: `crates/sift-core` (index and search) and `crates/sift` (CLI + T
 - [x] Run the search off the UI thread (search thread, newest query wins, stale results dropped).
 - [ ] GUI on Linux: X11 and Wayland, check scaling and fonts.
 - [x] Columns: name, path, size, modified. Click a header to sort: ascending, descending, back to relevance.
-- Open, open folder, copy path, delete to Recycle Bin / freedesktop Trash.
+- [x] Open, show in Explorer, copy path, delete to Recycle Bin / freedesktop Trash (buttons, right-click menu, Delete key). Ctrl and Shift select several rows.
+- [x] Filters in the query (`ext:`, `size:`, `file:`, `folder:`) and as buttons.
+- [x] `--json` for all commands; destructive ones need `--yes`.
 - Live updates: USN journal on Windows, `inotify` on Linux.
 
 ### Milestone 3: disk usage view
@@ -102,11 +104,13 @@ Same UI on both systems, one backend per OS behind a shared trait.
 - Same safety rules: nothing under `/usr`, `/bin`, `/lib`, `/boot` selected by default; deletes go to the Trash.
 
 **Windows backend**
-- List installed programs from `HKLM` and `HKCU` `...\Uninstall` (64- and 32-bit views) plus Store apps (`Get-AppxPackage` equivalent through WinRT).
-- Show size, publisher, install date, install location.
-- Run the program's own uninstaller (`UninstallString`, prefer `QuietUninstallString` only on request).
-- Leftover scan after uninstall: install folder, `%AppData%`, `%LocalAppData%`, `%ProgramData%`, registry keys under `Software\<Publisher>` and `Software\<Program>`, Start menu shortcuts, scheduled tasks, services.
-- Show leftovers as a checklist, nothing selected by default for registry keys. Delete files to the Recycle Bin. Export a `.reg` backup before deleting registry keys.
+- [x] List installed programs from `HKLM` and `HKCU` `...\Uninstall` (64- and 32-bit views), with icons.
+- Store apps (`Get-AppxPackage` equivalent through WinRT).
+- [x] Show size, publisher, install date, install location.
+- [x] Run the program's own uninstaller (`UninstallString`, prefer `QuietUninstallString` only on request).
+- [x] Leftover scan after uninstall: install folder, `%AppData%`, `%LocalAppData%`, `%ProgramData%`, registry keys under `Software\<Publisher>` and `Software\<Program>`, Start menu shortcuts.
+- Leftover scan: scheduled tasks, services, autostart entries.
+- [x] Show leftovers as a checklist, nothing selected by default for registry keys. Delete files to the Recycle Bin. Export a `.reg` backup before deleting registry keys.
 - Move the index into the service (option B).
 
 ### Milestone 5: polish and release
@@ -127,7 +131,7 @@ Same UI on both systems, one backend per OS behind a shared trait.
 
 - ~~GUI: Tauri 2 or egui.~~ **Decided: egui** (`crates/sift-gui`). The prototype shows 2.7 million results for `.` with 43 ms per search and 0.3 ms per frame while paging, because `ScrollArea::show_rows` only lays out the visible rows. Tauri was not prototyped: it would need a JS virtual list and an IPC call for every visible page, for no gain on this job.
 - Index persistence format: custom binary or `rkyv`.
-- Search syntax: copy Everything's (`ext:`, `size:>1gb`, `dm:today`) or keep it smaller.
+- Search syntax: `ext:` and `size:` follow Everything. Open: dates (`dm:today`) and paths.
 
 ## Not planned
 

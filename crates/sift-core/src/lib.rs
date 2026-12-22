@@ -9,6 +9,14 @@ use std::path::{Path, PathBuf};
 
 #[cfg(windows)]
 mod mft;
+pub mod programs;
+pub mod trash;
+#[cfg(windows)]
+mod win;
+#[cfg(windows)]
+pub use win::{is_admin, relaunch_as_admin};
+#[cfg(windows)]
+pub(crate) use win::{hidden, shell_execute};
 
 /// Parent value for entries that sit directly in a root.
 const ROOT: u32 = u32::MAX;
@@ -20,6 +28,8 @@ struct Node {
     name_len: u32,
     root: u16,
     is_dir: bool,
+    /// Deleted since the scan. The slot stays, so ids keep their meaning.
+    gone: bool,
     /// 0 when unknown (the MFT scan does not read sizes yet).
     size: u64,
     /// Modified time in seconds since 1970; 0 when unknown (same MFT limit).
@@ -153,13 +163,46 @@ impl Index {
     }
 
     pub fn has_children(&self, id: u32) -> bool {
-        self.kids_start[id as usize] != self.kids_start[id as usize + 1]
+        self.children(id).iter().any(|&k| !self.nodes[k as usize].gone)
+    }
+
+    fn children(&self, id: u32) -> &[u32] {
+        &self.kids[self.kids_start[id as usize] as usize..self.kids_start[id as usize + 1] as usize]
+    }
+
+    /// Take an entry and everything below it out of the index, after it was deleted.
+    pub fn remove(&mut self, id: u32) {
+        let total = self.totals[id as usize];
+        let (mut cur, mut depth) = (self.nodes[id as usize].parent, 0);
+        while cur != ROOT && cur != id && depth < 4096 {
+            let sum = &mut self.totals[cur as usize];
+            *sum = sum.saturating_sub(total);
+            let next = self.nodes[cur as usize].parent;
+            if next == cur {
+                break;
+            }
+            cur = next;
+            depth += 1;
+        }
+        let mut stack = vec![id];
+        while let Some(i) = stack.pop() {
+            let n = &mut self.nodes[i as usize];
+            if n.gone {
+                continue;
+            }
+            (n.gone, n.size) = (true, 0);
+            self.totals[i as usize] = 0;
+            stack.extend(self.children(i));
+        }
+    }
+
+    pub fn is_gone(&self, id: u32) -> bool {
+        self.nodes[id as usize].gone
     }
 
     /// Children of `id`, biggest first.
     pub fn children_by_size(&self, id: u32) -> Vec<u32> {
-        let (a, b) = (self.kids_start[id as usize] as usize, self.kids_start[id as usize + 1] as usize);
-        self.sorted_by_total(&self.kids[a..b])
+        self.sorted_by_total(self.children(id))
     }
 
     /// Entries directly in root number `root`, biggest first.
@@ -198,7 +241,7 @@ impl Index {
     /// Size and count per file extension (lowercase, `""` for none), biggest first.
     pub fn by_extension(&self, n: usize) -> Vec<(String, u64, u64)> {
         let mut map: std::collections::HashMap<&str, (u64, u64)> = std::collections::HashMap::new();
-        for node in self.nodes.iter().filter(|n| !n.is_dir) {
+        for node in self.nodes.iter().filter(|n| !n.is_dir && !n.gone) {
             let name = &self.lower[node.name_start as usize..(node.name_start + node.name_len) as usize];
             let ext = match name.rsplit_once('.') {
                 Some((stem, ext)) if !stem.is_empty() => ext,
@@ -215,7 +258,7 @@ impl Index {
     }
 
     fn sorted_by_total(&self, ids: &[u32]) -> Vec<u32> {
-        let mut v = ids.to_vec();
+        let mut v: Vec<u32> = ids.iter().copied().filter(|&i| !self.nodes[i as usize].gone).collect();
         v.par_sort_by_key(|&i| std::cmp::Reverse(self.totals[i as usize]));
         v
     }
@@ -249,6 +292,7 @@ impl Index {
             name_len: name.len() as u32,
             root,
             is_dir,
+            gone: false,
             size,
             modified,
         });
@@ -322,11 +366,13 @@ impl Index {
         }
     }
 
-    /// Ids of entries whose name matches every whitespace-separated term.
-    /// A term with `*` or `?` is a glob over the whole name; any other term
-    /// is a case-insensitive substring. Returns at most `limit` ids.
+    /// Ids of entries that match every whitespace-separated term, at most `limit`.
+    /// A term with `*` or `?` is a glob over the whole name; any other term is a
+    /// case-insensitive substring. Filters: `ext:pdf,docx`, `size:>100mb`,
+    /// `size:<1kb`, `file:` and `folder:`.
     pub fn search(&self, query: &str, limit: usize) -> Vec<u32> {
-        let terms: Vec<String> = query.split_whitespace().map(|t| t.to_ascii_lowercase()).collect();
+        let query = query.to_ascii_lowercase();
+        let terms: Vec<Term> = query.split_whitespace().map(Term::parse).collect();
         if terms.is_empty() {
             return Vec::new();
         }
@@ -336,9 +382,7 @@ impl Index {
             .enumerate()
             .filter(|(_, n)| {
                 let name = &self.lower[n.name_start as usize..(n.name_start + n.name_len) as usize];
-                terms.iter().all(|t| {
-                    if t.contains(['*', '?']) { glob(t.as_bytes(), name.as_bytes()) } else { name.contains(t.as_str()) }
-                })
+                !n.gone && terms.iter().all(|t| t.matches(name, n))
             })
             .map(|(i, _)| i as u32)
             .collect();
@@ -347,6 +391,62 @@ impl Index {
         hits.truncate(limit);
         hits
     }
+}
+
+/// One part of a query, already lowercase.
+enum Term<'a> {
+    Text(&'a str),
+    Glob(&'a str),
+    Ext(Vec<&'a str>),
+    Bigger(u64),
+    Smaller(u64),
+    Folder(bool),
+}
+
+impl<'a> Term<'a> {
+    fn parse(t: &'a str) -> Term<'a> {
+        if let Some(list) = t.strip_prefix("ext:") {
+            return Term::Ext(list.split(',').map(|e| e.trim_start_matches('.')).collect());
+        }
+        if let Some(n) = t.strip_prefix("size:>").and_then(parse_size) {
+            return Term::Bigger(n);
+        }
+        if let Some(n) = t.strip_prefix("size:<").and_then(parse_size) {
+            return Term::Smaller(n);
+        }
+        match t {
+            "folder:" => Term::Folder(true),
+            "file:" => Term::Folder(false),
+            _ if t.contains(['*', '?']) => Term::Glob(t),
+            _ => Term::Text(t),
+        }
+    }
+
+    fn matches(&self, name: &str, n: &Node) -> bool {
+        match self {
+            Term::Text(t) => name.contains(t),
+            Term::Glob(t) => glob(t.as_bytes(), name.as_bytes()),
+            Term::Ext(list) => !n.is_dir && name.rsplit_once('.').is_some_and(|(_, e)| list.contains(&e)),
+            Term::Bigger(b) => !n.is_dir && n.size > *b,
+            Term::Smaller(b) => !n.is_dir && n.size < *b,
+            Term::Folder(want) => n.is_dir == *want,
+        }
+    }
+}
+
+/// `1.5gb` → bytes. Expects lowercase.
+fn parse_size(s: &str) -> Option<u64> {
+    let digits = s.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+    let shift = match &s[digits.len()..] {
+        "" | "b" => 0,
+        "k" | "kb" => 10,
+        "m" | "mb" => 20,
+        "g" | "gb" => 30,
+        "t" | "tb" => 40,
+        _ => return None,
+    };
+    let n: f64 = digits.parse().ok()?;
+    (n >= 0.0).then_some((n * (1u64 << shift) as f64) as u64)
 }
 
 /// Keep the `n` entries with the biggest value, biggest first.
@@ -443,6 +543,18 @@ pub fn human_size(n: u64) -> String {
         u += 1;
     }
     if u == 0 { format!("{n} B") } else { format!("{v:.1} {}", U[u]) }
+}
+
+/// Open a file or folder the way a double-click does.
+pub fn open(p: &Path) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // Explorer opens it as the normal user, even when Sift runs as administrator.
+        let _ = std::process::Command::new("explorer").raw_arg(format!("\"{}\"", p.display())).spawn();
+    }
+    #[cfg(not(windows))]
+    let _ = std::process::Command::new(if cfg!(target_os = "macos") { "open" } else { "xdg-open" }).arg(p).spawn();
 }
 
 /// Open the file manager with the file selected.
@@ -620,6 +732,43 @@ mod tests {
         assert_eq!(folders, [("a".to_string(), 10), ("b".to_string(), 5)]);
         let exts = ix.by_extension(5);
         assert_eq!(exts, [("bin".to_string(), 100, 1), ("txt".to_string(), 15, 2)]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn remove_updates_totals_and_search() {
+        let dir = std::env::temp_dir().join(format!("sift-remove-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("a").join("b")).unwrap();
+        std::fs::write(dir.join("a").join("f1.txt"), [0u8; 10]).unwrap();
+        std::fs::write(dir.join("a").join("b").join("f2.txt"), [0u8; 5]).unwrap();
+        std::fs::write(dir.join("g.txt"), [0u8; 100]).unwrap();
+        let mut ix = Index::build(std::slice::from_ref(&dir));
+        let id = |ix: &Index, n: &str| ix.search(n, 99).into_iter().find(|&i| ix.info(i).name == n).unwrap();
+        let (a, b) = (id(&ix, "a"), id(&ix, "b"));
+        ix.remove(b);
+        assert_eq!((ix.info(a).total, ix.root_total(0)), (10, 110));
+        assert_eq!(ix.children_by_size(a).len(), 1);
+        assert_eq!(ix.search("txt", 9).len(), 2);
+        ix.remove(b);
+        ix.remove(a);
+        assert_eq!((ix.root_total(0), ix.top_by_size(0).len()), (100, 1));
+        assert_eq!(ix.by_extension(9), [("txt".to_string(), 100, 1)]);
+        assert_eq!(ix.largest_files(9).len(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn search_filters() {
+        let dir = std::env::temp_dir().join(format!("sift-filter-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("doc.pdf.d")).unwrap();
+        std::fs::write(dir.join("a.PDF"), [0u8; 2000]).unwrap();
+        std::fs::write(dir.join("b.txt"), [0u8; 10]).unwrap();
+        let ix = Index::build(std::slice::from_ref(&dir));
+        let n = |q: &str| ix.search(q, 99).len();
+        assert_eq!((n("ext:pdf"), n("ext:.pdf,txt"), n("ext:pdf b")), (1, 2, 0));
+        assert_eq!((n("size:>1kb"), n("size:<1kb"), n("size:>x")), (1, 1, 0));
+        assert_eq!((n("folder:"), n("file:"), n("folder: pdf")), (1, 2, 1));
+        assert_eq!((parse_size("1.5k"), parse_size("2gb"), parse_size("-1")), (Some(1536), Some(2 << 30), None));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -1,697 +1,561 @@
 #![windows_subsystem = "windows"]
 
-use eframe::egui;
-use sift_core::{Index, SortKey};
-use std::collections::HashSet;
-use std::sync::{Arc, mpsc};
+mod disk;
+mod files;
+mod programs;
+mod search;
+mod theme;
+
+use eframe::egui::{self, Key, Modifiers, RichText, Ui};
+use files::{Act, REVEAL, TRASH};
+use sift_core::programs::{Kind, Leftover, Program};
+use sift_core::{Index, human_size};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock, mpsc};
 use std::time::{Duration, Instant};
-
-const ROW_H: f32 = 24.0;
-const SIZE_W: f32 = 90.0;
-const DATE_W: f32 = 140.0;
-
-/// Sort choice: `None` keeps the relevance order from the search.
-type Sort = Option<(SortKey, bool)>;
-
-fn format_date(secs: u32) -> String {
-    use chrono::{DateTime, Local};
-    match DateTime::from_timestamp(secs as i64, 0) {
-        Some(t) if secs > 0 => t.with_timezone(&Local).format("%Y-%m-%d %H:%M").to_string(),
-        _ => String::new(),
-    }
-}
+use theme::{pal, primary, semibold};
 
 fn main() -> eframe::Result {
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Sift")
-            .with_inner_size([960.0, 640.0])
-            .with_min_inner_size([480.0, 320.0]),
+            .with_inner_size([1100.0, 720.0])
+            .with_min_inner_size([760.0, 420.0]),
         ..Default::default()
     };
     eframe::run_native("Sift", opts, Box::new(|cc| Ok(Box::new(App::new(&cc.egui_ctx)))))
 }
 
+#[derive(PartialEq, Clone, Copy)]
+enum Tab {
+    Search,
+    Disk,
+    Programs,
+}
+
+/// Results of background work.
+enum Msg {
+    Indexed(Index),
+    Deleted { done: usize, failed: Vec<String> },
+    Programs(Result<Vec<Program>, String>),
+    /// Pixels by program id.
+    Icons(Vec<(String, Vec<u8>)>),
+    /// The uninstaller finished or was given up on. `Ok(None)`: still installed.
+    Uninstalled(Program, Result<Option<Vec<Leftover>>, String>),
+    Cleaned { done: usize, failed: Vec<String> },
+}
+
+enum Dialog {
+    /// Keeps the index its ids belong to: a scan may bring a new one while the dialog is open.
+    Delete { ix: Arc<RwLock<Index>>, ids: Vec<u32>, paths: Vec<PathBuf>, size: u64 },
+    Uninstall { program: Program, quiet: bool },
+    Waiting { name: String, stop: Arc<AtomicBool> },
+    Leftovers { program: Program, items: Vec<(Leftover, bool)> },
+    Info { title: String, lines: Vec<String> },
+}
+
 struct App {
-    rx: Option<mpsc::Receiver<Index>>,
-    ix: Option<Arc<Index>>,
-    /// Queries go to the search thread; results come back tagged with the query's number.
-    query_tx: Option<mpsc::Sender<(u64, String, Sort)>>,
-    result_rx: Option<mpsc::Receiver<(u64, Vec<u32>, Duration)>>,
-    sent: u64,
-    sort: Sort,
-    mode: Mode,
-    disk: Disk,
-    started: Instant,
-    index_time: Duration,
-    query: String,
-    hits: Vec<u32>,
-    selected: Option<usize>,
-    search_time: Duration,
-    frame_time: Duration,
-    scroll_y: f32,
+    /// Folders to index: the command line arguments, or all drives.
+    roots: Vec<PathBuf>,
+    tx: mpsc::Sender<Msg>,
+    rx: mpsc::Receiver<Msg>,
+    ix: Option<Arc<RwLock<Index>>>,
+    /// Set while a scan runs.
+    scanning: Option<Instant>,
+    scan_time: Duration,
+    tab: Tab,
+    search: search::Search,
+    disk: disk::Disk,
+    programs: programs::Programs,
+    dialog: Option<Dialog>,
+    /// Line at the bottom of the window.
+    notice: String,
 }
 
 impl App {
     fn new(ctx: &egui::Context) -> Self {
+        theme::setup(ctx);
+        let roots: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
         let (tx, rx) = mpsc::channel();
-        let ctx = ctx.clone();
+        let mut app = App {
+            roots: if roots.is_empty() { sift_core::default_roots() } else { roots },
+            tx,
+            rx,
+            ix: None,
+            scanning: None,
+            scan_time: Duration::ZERO,
+            tab: Tab::Search,
+            search: Default::default(),
+            disk: Default::default(),
+            programs: Default::default(),
+            dialog: None,
+            notice: String::new(),
+        };
+        app.search.focus = true;
+        app.scan(ctx);
+        app
+    }
+
+    /// Run `work` on its own thread and hand its result to `receive`.
+    fn spawn(&self, ctx: &egui::Context, work: impl FnOnce() -> Msg + Send + 'static) {
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
-            let _ = tx.send(Index::build(&sift_core::default_roots()));
+            let _ = tx.send(work());
             ctx.request_repaint();
         });
-        App {
-            rx: Some(rx),
-            ix: None,
-            query_tx: None,
-            result_rx: None,
-            sent: 0,
-            sort: None,
-            mode: Mode::Search,
-            disk: Disk::default(),
-            started: Instant::now(),
-            index_time: Duration::ZERO,
-            query: String::new(),
-            hits: Vec::new(),
-            selected: None,
-            search_time: Duration::ZERO,
-            frame_time: Duration::ZERO,
-            scroll_y: 0.0,
+    }
+
+    fn scan(&mut self, ctx: &egui::Context) {
+        if self.scanning.is_none() {
+            self.scanning = Some(Instant::now());
+            let roots = self.roots.clone();
+            self.spawn(ctx, move || Msg::Indexed(Index::build(&roots)));
         }
     }
 
-    /// Send the current query to the search thread. Typing never waits for it.
-    fn search(&mut self) {
-        if let Some(tx) = &self.query_tx {
-            self.sent += 1;
-            let _ = tx.send((self.sent, self.query.clone(), self.sort));
+    fn load_programs(&mut self, ctx: &egui::Context) {
+        if !self.programs.loading {
+            self.programs.loading = true;
+            self.spawn(ctx, || Msg::Programs(sift_core::programs::list()));
         }
     }
 
-    fn start_search_thread(&mut self, ix: Arc<Index>, ctx: egui::Context) {
-        let (query_tx, query_rx) = mpsc::channel::<(u64, String, Sort)>();
-        let (result_tx, result_rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            while let Ok(mut q) = query_rx.recv() {
-                // Skip queries that were already replaced by newer keystrokes.
-                while let Ok(newer) = query_rx.try_recv() {
-                    q = newer;
+    fn receive(&mut self, ctx: &egui::Context, msg: Msg) {
+        match msg {
+            Msg::Indexed(ix) => {
+                self.scan_time = self.scanning.take().map_or(Duration::ZERO, |t| t.elapsed());
+                let ix = Arc::new(RwLock::new(ix));
+                self.ix = Some(ix.clone());
+                self.disk = Default::default();
+                self.search.start(ix, ctx.clone());
+            }
+            Msg::Deleted { done, failed } => {
+                self.disk.refresh();
+                self.search.run();
+                self.finished(done, failed);
+            }
+            Msg::Programs(list) => {
+                if let Ok(all) = &list {
+                    let new: Vec<Program> = all.iter().filter(|p| !self.programs.icons.contains_key(&p.id)).cloned().collect();
+                    self.spawn(ctx, move || {
+                        let read = |p: Program| Some((sift_core::programs::icon(&p, programs::ICON_PX)?, p.id));
+                        Msg::Icons(new.into_iter().filter_map(read).map(|(px, id)| (id, px)).collect())
+                    });
                 }
-                let t = Instant::now();
-                let mut hits = ix.search(&q.1, usize::MAX);
-                if let Some((key, desc)) = q.2 {
-                    ix.sort(&mut hits, key, desc);
+                self.programs.all = Some(list);
+                self.programs.loading = false;
+            }
+            Msg::Icons(icons) => {
+                for (id, px) in icons {
+                    let side = programs::ICON_PX as usize;
+                    let image = egui::ColorImage::from_rgba_premultiplied([side, side], &px);
+                    let texture = ctx.load_texture(&id, image, egui::TextureOptions::LINEAR);
+                    self.programs.icons.insert(id, texture);
                 }
-                if result_tx.send((q.0, hits, t.elapsed())).is_err() {
-                    break;
+            }
+            Msg::Uninstalled(program, result) => {
+                self.load_programs(ctx);
+                let name = &program.name;
+                self.dialog = match result {
+                    Ok(Some(left)) if left.is_empty() => {
+                        self.notice = format!("{name} is uninstalled and left nothing behind");
+                        None
+                    }
+                    Ok(Some(left)) => {
+                        let items = left.into_iter().map(|l| (l.sure, l)).map(|(on, l)| (l, on)).collect();
+                        Some(Dialog::Leftovers { program, items })
+                    }
+                    Ok(None) => Some(Dialog::Info {
+                        title: format!("{name} is still installed"),
+                        lines: vec!["Its uninstaller was cancelled or is still running. Sift changed nothing.".into()],
+                    }),
+                    Err(e) => Some(Dialog::Info { title: format!("Could not uninstall {name}"), lines: vec![e] }),
+                };
+            }
+            Msg::Cleaned { done, failed } => {
+                self.load_programs(ctx);
+                self.finished(done, failed);
+            }
+        }
+    }
+
+    fn finished(&mut self, done: usize, failed: Vec<String>) {
+        self.notice = format!("{done} {} removed", if done == 1 { "item" } else { "items" });
+        if !failed.is_empty() {
+            self.dialog = Some(Dialog::Info { title: format!("{} could not be removed", failed.len()), lines: failed });
+        }
+    }
+
+    fn act(&mut self, ctx: &egui::Context, act: Act) {
+        let Some(shared) = self.ix.clone() else { return };
+        let ix = shared.read().unwrap();
+        let ids = if self.tab == Tab::Disk { &self.disk.picked.ids } else { &self.search.picked.ids };
+        let ids: Vec<u32> = ids.iter().copied().filter(|&i| !ix.is_gone(i)).collect();
+        let mut paths: Vec<PathBuf> = ids.iter().map(|&i| ix.path(i)).collect();
+        match act {
+            Act::Open => paths.iter().for_each(|p| sift_core::open(p)),
+            Act::Reveal => paths.iter().take(1).for_each(|p| sift_core::reveal(p)),
+            Act::CopyPath => {
+                paths.sort();
+                let text: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
+                ctx.copy_text(text.join("\n"));
+                self.notice = if text.len() == 1 { "Path copied".into() } else { format!("{} paths copied", text.len()) };
+            }
+            Act::Delete if !ids.is_empty() => {
+                // A folder takes its contents along, so entries inside a selected folder are dropped.
+                let mut both: Vec<(PathBuf, u32)> = paths.into_iter().zip(ids).collect();
+                both.sort();
+                let mut keep: Vec<(PathBuf, u32)> = Vec::new();
+                for e in both {
+                    if !keep.iter().any(|k| e.0.starts_with(&k.0)) {
+                        keep.push(e);
+                    }
                 }
-                ctx.request_repaint();
+                let size = keep.iter().map(|e| ix.info(e.1).total).sum();
+                let (paths, ids) = keep.into_iter().unzip();
+                self.dialog = Some(Dialog::Delete { ix: shared.clone(), ids, paths, size });
+            }
+            Act::Delete => {}
+        }
+    }
+
+    fn delete(&mut self, ctx: &egui::Context, ix: Arc<RwLock<Index>>, ids: Vec<u32>, paths: Vec<PathBuf>) {
+        self.notice = "Moving to the Recycle Bin…".into();
+        self.spawn(ctx, move || {
+            let (mut done, mut failed) = (0, Vec::new());
+            for (id, path) in ids.into_iter().zip(paths) {
+                match sift_core::trash::delete(&path) {
+                    Ok(()) => {
+                        ix.write().unwrap().remove(id);
+                        done += 1;
+                    }
+                    Err(e) => failed.push(format!("{}: {e}", path.display())),
+                }
+            }
+            Msg::Deleted { done, failed }
+        });
+    }
+
+    fn uninstall(&mut self, ctx: &egui::Context, program: Program, quiet: bool) {
+        let stop = Arc::new(AtomicBool::new(false));
+        self.dialog = Some(Dialog::Waiting { name: program.name.clone(), stop: stop.clone() });
+        self.spawn(ctx, move || {
+            use sift_core::programs::{leftovers, uninstall};
+            let gone = if program.broken { Ok(true) } else { uninstall(&program, quiet, |_| !stop.load(Ordering::Relaxed)) };
+            let result = match gone {
+                Ok(true) => leftovers(&program).map(Some),
+                Ok(false) => Ok(None),
+                Err(e) => Err(e),
+            };
+            Msg::Uninstalled(program, result)
+        });
+    }
+
+    fn clean(&mut self, ctx: &egui::Context, items: Vec<Leftover>) {
+        self.notice = "Removing leftovers…".into();
+        self.spawn(ctx, move || {
+            let (mut done, mut failed) = (0, Vec::new());
+            for l in &items {
+                match sift_core::programs::remove(l) {
+                    Ok(()) => done += 1,
+                    Err(e) => failed.push(format!("{}: {e}", l.path)),
+                }
+            }
+            Msg::Cleaned { done, failed }
+        });
+    }
+
+    fn sidebar(&mut self, ui: &mut Ui) {
+        let p = pal(ui);
+        ui.add_space(4.0);
+        ui.label(RichText::new("Sift").font(semibold(22.0)));
+        ui.add_space(10.0);
+        for (tab, label, key) in
+            [(Tab::Search, "Search", Key::Num1), (Tab::Disk, "Disk usage", Key::Num2), (Tab::Programs, "Programs", Key::Num3)]
+        {
+            let (rect, resp) = theme::row(ui, 34.0, self.tab == tab, label);
+            let face = if self.tab == tab { semibold(14.0) } else { theme::font(14.0) };
+            theme::cell(ui, rect, (6.0, rect.width()), label, face, p.text, false);
+            let pressed = self.dialog.is_none() && ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, key));
+            let tip = format!("Ctrl+{}", key.name());
+            if resp.on_hover_text(tip).clicked() || pressed {
+                self.tab = tab;
+                self.search.focus = tab == Tab::Search;
+                self.programs.focus = tab == Tab::Programs;
+            }
+        }
+        ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+            ui.add_space(4.0);
+            let wide = egui::vec2(ui.available_width(), 30.0);
+            if let Some(t) = self.scanning {
+                ui.horizontal(|ui| {
+                    ui.add(egui::Spinner::new().size(14.0));
+                    ui.weak(format!("Scanning, {} s", t.elapsed().as_secs()));
+                });
+            } else if ui.add(egui::Button::new("Scan again").min_size(wide)).on_hover_text("F5").clicked() {
+                self.scan(ui.ctx());
+            }
+            #[cfg(windows)]
+            if !sift_core::is_admin() {
+                let tip = "Reads the file table of the drive directly, which makes the scan much faster.";
+                if ui.add(egui::Button::new("Restart as admin").min_size(wide)).on_hover_text(tip).clicked() {
+                    match sift_core::relaunch_as_admin() {
+                        Ok(()) => ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close),
+                        Err(e) => self.notice = format!("Not restarted: {e}"),
+                    }
+                }
+            }
+            if let (Some(ix), None) = (&self.ix, self.scanning) {
+                ui.weak(format!("{} items in {:.1} s", ix.read().unwrap().len(), self.scan_time.as_secs_f32()));
             }
         });
-        self.query_tx = Some(query_tx);
-        self.result_rx = Some(result_rx);
     }
 
-    fn reveal_selected(&self) {
-        if let (Some(ix), Some(i)) = (&self.ix, self.selected)
-            && let Some(&id) = self.hits.get(i)
-        {
-            sift_core::reveal(&ix.hit(id).path);
+    /// Bottom line: what is selected with its actions, else the last result.
+    fn footer(&mut self, ui: &mut Ui) {
+        let mut act = None;
+        ui.horizontal(|ui| {
+            let right = |ui: &mut Ui, add: &mut dyn FnMut(&mut Ui)| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| add(ui));
+            };
+            if self.tab == Tab::Programs {
+                let Some(p) = self.programs.selected().cloned() else {
+                    let n = self.programs.all.as_ref().and_then(|a| a.as_ref().ok()).map_or(0, |a| a.len());
+                    ui.weak(if self.notice.is_empty() { format!("{n} programs") } else { self.notice.clone() });
+                    return;
+                };
+                right(ui, &mut |ui| {
+                    let label = if p.broken { "Find leftovers…" } else { "Uninstall…" };
+                    if ui.add(primary(ui, label)).clicked() {
+                        self.dialog = Some(Dialog::Uninstall { program: p.clone(), quiet: false });
+                    }
+                    if let Some(dir) = p.location.as_ref().filter(|d| d.is_dir())
+                        && ui.button("Open folder").clicked()
+                    {
+                        sift_core::open(dir);
+                    }
+                    let text = if p.version.is_empty() { p.name.clone() } else { format!("{}  ({})", p.name, p.version) };
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.add(egui::Label::new(text).truncate());
+                    });
+                });
+                return;
+            }
+            let ids = if self.tab == Tab::Disk { &self.disk.picked.ids } else { &self.search.picked.ids };
+            let (n, size) = match &self.ix {
+                Some(ix) => (ids.len(), ids.iter().map(|&i| ix.read().unwrap().info(i).total).sum()),
+                None => (0, 0),
+            };
+            let info = if self.notice.is_empty() && self.tab == Tab::Search { self.search.status() } else { self.notice.clone() };
+            if n == 0 {
+                ui.weak(info);
+                return;
+            }
+            ui.label(if size > 0 { format!("{n} selected, {}", human_size(size)) } else { format!("{n} selected") });
+            ui.weak(info);
+            right(ui, &mut |ui| {
+                if ui.button(RichText::new(TRASH).color(pal(ui).danger)).clicked() {
+                    act = Some(Act::Delete);
+                }
+                if ui.button(if n == 1 { "Copy path" } else { "Copy paths" }).clicked() {
+                    act = Some(Act::CopyPath);
+                }
+                if n == 1 {
+                    if ui.button(REVEAL).clicked() {
+                        act = Some(Act::Reveal);
+                    }
+                    if ui.button("Open").clicked() {
+                        act = Some(Act::Open);
+                    }
+                }
+            });
+        });
+        if let Some(a) = act {
+            self.act(ui.ctx(), a);
         }
     }
+
+    fn dialogs(&mut self, ctx: &egui::Context) {
+        let Some(mut dialog) = self.dialog.take() else { return };
+        let (mut close, mut go) = (false, false);
+        let frame = egui::Frame::window(&ctx.global_style()).inner_margin(20);
+        let modal = egui::Modal::new(egui::Id::unique("dialog")).frame(frame).show(ctx, |ui| {
+            ui.set_width(520.0);
+            let title = |ui: &mut Ui, text: String| {
+                ui.add(egui::Label::new(RichText::new(text).font(semibold(18.0))).wrap());
+                ui.add_space(6.0);
+            };
+            // Cancel on the left, the action on the right.
+            let mut buttons = |ui: &mut Ui, cancel: &str, action: Option<(String, bool)>| {
+                ui.add_space(12.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                    if let Some((text, enabled)) = action {
+                        go = ui.add_enabled(enabled, primary(ui, text)).clicked();
+                    }
+                    close = ui.button(cancel).clicked();
+                });
+            };
+            match &mut dialog {
+                Dialog::Delete { paths, size, .. } => {
+                    let bin = if cfg!(windows) { "Recycle Bin" } else { "Trash" };
+                    title(ui, match &paths[..] {
+                        [one] => format!("Move \"{}\" to the {bin}?", one.file_name().unwrap_or_default().to_string_lossy()),
+                        many => format!("Move {} items to the {bin}?", many.len()),
+                    });
+                    path_list(ui, paths.iter().map(|p| p.display().to_string()));
+                    let size = if *size > 0 { format!("{}. ", human_size(*size)) } else { String::new() };
+                    ui.weak(format!("{size}You can restore it from the {bin}."));
+                    buttons(ui, "Cancel", Some((format!("Move to {bin}"), true)));
+                }
+                Dialog::Uninstall { program, quiet } if program.broken => {
+                    *quiet = false;
+                    title(ui, format!("Find leftovers of {}?", program.name));
+                    ui.label("Its uninstaller no longer exists, so Sift can only look for what is left. You choose what to remove.");
+                    buttons(ui, "Cancel", Some(("Find leftovers".into(), true)));
+                }
+                Dialog::Uninstall { program, quiet } => {
+                    title(ui, format!("Uninstall {}?", program.name));
+                    ui.label("Sift starts the program's own uninstaller. When it is done, Sift shows what it left behind.");
+                    if program.quiet.is_some() {
+                        ui.checkbox(quiet, "Without the uninstaller's windows");
+                    }
+                    buttons(ui, "Cancel", Some(("Uninstall".into(), true)));
+                }
+                Dialog::Waiting { name, stop } => {
+                    title(ui, format!("Uninstalling {name}"));
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Follow the steps in the uninstaller's window.");
+                    });
+                    buttons(ui, "Stop waiting", None);
+                    if close {
+                        stop.store(true, Ordering::Relaxed);
+                    }
+                }
+                Dialog::Leftovers { program, items } => {
+                    title(ui, format!("{} left {} behind", program.name, if items.len() == 1 { "1 item".into() } else { format!("{} items", items.len()) }));
+                    egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        for (kind, heading) in [(false, "Files and folders"), (true, "Registry keys")] {
+                            if !items.iter().any(|(l, _)| (l.kind == Kind::Registry) == kind) {
+                                continue;
+                            }
+                            ui.label(RichText::new(heading).font(semibold(13.0)));
+                            for (l, on) in items.iter_mut().filter(|(l, _)| (l.kind == Kind::Registry) == kind) {
+                                ui.horizontal(|ui| {
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        if l.kind != Kind::Registry {
+                                            ui.weak(human_size(l.size));
+                                        }
+                                        if !l.sure {
+                                            ui.weak("check first");
+                                        }
+                                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                                            ui.checkbox(on, l.path.as_str()).on_hover_text(&l.path);
+                                        });
+                                    });
+                                });
+                            }
+                        }
+                    });
+                    ui.add_space(4.0);
+                    ui.label("These folders can hold your own data, like saved games, bookmarks or passwords.");
+                    ui.weak("Files go to the Recycle Bin. Registry keys are saved first, in %LOCALAPPDATA%\\Sift\\registry-backups.");
+                    let n = items.iter().filter(|i| i.1).count();
+                    buttons(ui, "Keep all", Some((format!("Remove {n} selected"), n > 0)));
+                }
+                Dialog::Info { title: text, lines } => {
+                    title(ui, text.clone());
+                    path_list(ui, lines.iter().cloned());
+                    buttons(ui, "Close", None);
+                }
+            }
+        });
+        let waiting = matches!(dialog, Dialog::Waiting { .. });
+        close |= !waiting && modal.should_close();
+        match dialog {
+            Dialog::Delete { ix, ids, paths, .. } if go => self.delete(ctx, ix, ids, paths),
+            Dialog::Uninstall { program, quiet } if go => self.uninstall(ctx, program, quiet),
+            Dialog::Leftovers { items, .. } if go => {
+                self.clean(ctx, items.into_iter().filter(|i| i.1).map(|i| i.0).collect());
+            }
+            // The waiting dialog goes away when its thread reports back.
+            d if waiting || !close => self.dialog = Some(d),
+            _ => {}
+        }
+    }
+}
+
+/// Up to a few lines of paths, the rest scrolls.
+fn path_list(ui: &mut Ui, lines: impl Iterator<Item = String>) {
+    egui::ScrollArea::vertical().max_height(200.0).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        for line in lines {
+            ui.add(egui::Label::new(line).wrap());
+        }
+    });
+    ui.add_space(4.0);
 }
 
 impl eframe::App for App {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let frame_start = Instant::now();
-
-        if let Some(rx) = &self.rx
-            && let Ok(ix) = rx.try_recv()
-        {
-            self.index_time = self.started.elapsed();
-            let ix = Arc::new(ix);
-            self.ix = Some(ix.clone());
-            self.rx = None;
-            self.start_search_thread(ix, ui.ctx().clone());
-            self.search();
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        while let Ok(msg) = self.rx.try_recv() {
+            self.receive(&ctx, msg);
+        }
+        let p = pal(ui);
+        // Keys belong to an open dialog or menu first.
+        let keys = self.dialog.is_none() && !egui::Popup::is_any_open(&ctx);
+        if keys && ui.input(|i| i.key_pressed(Key::F5)) {
+            self.scan(&ctx);
+        }
+        // A new click or key makes the last message old news.
+        if keys && ui.input(|i| i.pointer.any_pressed() || i.events.iter().any(|e| matches!(e, egui::Event::Text(_)))) {
+            self.notice.clear();
         }
 
-        // Take the newest finished search; drop results of replaced queries.
-        if let Some(rx) = &self.result_rx {
-            while let Ok((id, hits, took)) = rx.try_recv() {
-                if id == self.sent {
-                    self.hits = hits;
-                    self.search_time = took;
-                    self.selected = (!self.hits.is_empty()).then_some(0);
-                }
-            }
-        }
-
-        // Keyboard: arrows move the selection, Enter reveals, Esc clears.
-        let search_mode = self.mode == Mode::Search;
-        let (down, up, enter, esc, page) = ui.input(|i| {
-            if !search_mode {
-                return (false, false, false, false, 0);
-            }
-            (
-                i.key_pressed(egui::Key::ArrowDown),
-                i.key_pressed(egui::Key::ArrowUp),
-                i.key_pressed(egui::Key::Enter),
-                i.key_pressed(egui::Key::Escape),
-                i.key_pressed(egui::Key::PageDown) as i32 - i.key_pressed(egui::Key::PageUp) as i32,
-            )
-        });
-        let n = self.hits.len();
-        let mut moved = false;
-        if n > 0 {
-            let cur = self.selected.unwrap_or(0) as i64;
-            let step = down as i64 - up as i64 + page as i64 * 20;
-            if step != 0 {
-                self.selected = Some((cur + step).clamp(0, n as i64 - 1) as usize);
-                moved = true;
-            }
-        }
-        if enter {
-            self.reveal_selected();
-        }
-        if esc && !self.query.is_empty() {
-            self.query.clear();
-            self.search();
-        }
-
-        egui::Panel::top("search").show(ui, |ui| {
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut self.mode, Mode::Search, "Search");
-                ui.selectable_value(&mut self.mode, Mode::Disk, "Disk usage");
-            });
-            if self.mode == Mode::Disk {
-                ui.add_space(6.0);
-                return;
-            }
-            ui.add_space(6.0);
-            let edit = egui::TextEdit::singleline(&mut self.query)
-                .hint_text("Search files and folders")
-                .desired_width(f32::INFINITY)
-                .font(egui::TextStyle::Heading)
-                .margin(egui::vec2(10.0, 8.0));
-            let r = ui.add(edit);
-            // The search field keeps focus: typing always searches.
-            r.request_focus();
-            if r.changed() {
-                self.search();
-            }
-            ui.add_space(10.0);
-        });
-
-        egui::Panel::bottom("status").show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let status = match &self.ix {
-                    None => format!("Indexing… {:.0} s", self.started.elapsed().as_secs_f32()),
-                    Some(ix) => {
-                        let method = ix.roots().iter().map(|(r, m)| format!("{} {:?}", r.display(), m));
-                        format!(
-                            "{} items indexed in {:.1} s ({})",
-                            ix.len(),
-                            self.index_time.as_secs_f32(),
-                            method.collect::<Vec<_>>().join(", ")
-                        )
+        let side = egui::Frame::new().fill(p.side).inner_margin(12);
+        egui::Panel::left("sidebar").exact_size(190.0).resizable(false).show_separator_line(false).frame(side).show(ui, |ui| self.sidebar(ui));
+        let foot = egui::Frame::new().fill(p.content).inner_margin(egui::Margin::symmetric(16, 8));
+        egui::Panel::bottom("footer").exact_size(48.0).frame(foot).show(ui, |ui| self.footer(ui));
+        let main = egui::Frame::new().fill(p.content).inner_margin(egui::Margin { left: 16, right: 8, top: 14, bottom: 0 });
+        let mut act = None;
+        egui::CentralPanel::default().frame(main).show(ui, |ui| {
+            let ix = self.ix.clone();
+            let ix = ix.as_ref().map(|ix| ix.read().unwrap());
+            match self.tab {
+                Tab::Search => act = self.search.show(ui, ix.as_deref(), keys),
+                Tab::Disk => match ix.as_deref() {
+                    Some(ix) => match self.disk.show(ui, ix, keys) {
+                        Some(disk::Out::Act(a)) => act = Some(a),
+                        Some(disk::Out::Type(ext)) => {
+                            self.search.by_type(&ext);
+                            self.tab = Tab::Search;
+                        }
+                        None => {}
+                    },
+                    None => theme::empty(ui, "Reading your drives", "Sizes appear as soon as the first scan is done."),
+                },
+                Tab::Programs => {
+                    if self.programs.all.is_none() {
+                        self.load_programs(&ctx);
                     }
-                };
-                ui.weak(status);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.weak(format!(
-                        "search {:.0} ms · frame {:.1} ms",
-                        self.search_time.as_secs_f64() * 1e3,
-                        self.frame_time.as_secs_f64() * 1e3
-                    ));
-                });
-            });
-        });
-
-        egui::CentralPanel::default().show(ui, |ui| {
-            if self.mode == Mode::Disk {
-                match self.ix.clone() {
-                    Some(ix) => self.disk.show(ui, &ix),
-                    None => {
-                        ui.centered_and_justified(|ui| ui.spinner());
+                    if self.programs.show(ui)
+                        && let Some(program) = self.programs.selected().cloned()
+                    {
+                        self.dialog = Some(Dialog::Uninstall { program, quiet: false });
                     }
-                }
-                return;
-            }
-            let Some(ix) = &self.ix else {
-                ui.centered_and_justified(|ui| ui.spinner());
-                return;
-            };
-            if self.query.trim().is_empty() {
-                ui.centered_and_justified(|ui| ui.weak("Type to search all drives"));
-                return;
-            }
-            ui.weak(format!("{} results", n));
-            ui.add_space(4.0);
-
-            // Rows sit inside the scroll area, which reserves room for its bar.
-            let cols = Cols::new(ui.available_width() - ui.spacing().scroll.allocated_width());
-            let (hrect, _) = ui.allocate_exact_size(egui::vec2(cols.total, ROW_H), egui::Sense::hover());
-            let mut sort_click = None;
-            for (key, label, x0, x1, right) in [
-                (SortKey::Name, "Name", cols.name.0, cols.name.1, false),
-                (SortKey::Path, "Path", cols.path.0, cols.path.1, false),
-                (SortKey::Size, "Size", cols.size.0, cols.size.1, true),
-                (SortKey::Modified, "Modified", cols.date.0, cols.date.1, false),
-            ] {
-                let cell = egui::Rect::from_min_max(
-                    egui::pos2(hrect.left() + x0, hrect.top()),
-                    egui::pos2(hrect.left() + x1, hrect.bottom()),
-                );
-                let resp = ui.interact(cell, ui.scope_id().with(label), egui::Sense::click());
-                let arrow = match self.sort {
-                    Some((k, desc)) if k == key => if desc { " ↓" } else { " ↑" },
-                    _ => "",
-                };
-                let color = if resp.hovered() { ui.visuals().text_color() } else { ui.visuals().strong_text_color() };
-                let (pos, align) = if right {
-                    (egui::pos2(cell.right() - 4.0, cell.center().y), egui::Align2::RIGHT_CENTER)
-                } else {
-                    (egui::pos2(cell.left() + 8.0, cell.center().y), egui::Align2::LEFT_CENTER)
-                };
-                ui.painter().text(pos, align, format!("{label}{arrow}"), egui::FontId::proportional(12.5), color);
-                if resp.clicked() {
-                    sort_click = Some(key);
-                }
-            }
-            ui.separator();
-
-            let mut area = egui::ScrollArea::vertical().auto_shrink(false);
-            if moved && let Some(sel) = self.selected {
-                // Keep the selected row on screen when the keyboard moves it.
-                let spacing = ui.spacing().item_spacing.y;
-                let y = sel as f32 * (ROW_H + spacing);
-                let view = ui.available_height();
-                let off = self.scroll_y;
-                if y < off {
-                    area = area.vertical_scroll_offset(y);
-                } else if y + ROW_H > off + view {
-                    area = area.vertical_scroll_offset(y + ROW_H - view);
-                }
-            }
-            let mut clicked = None;
-            let mut double = false;
-            let out = area.show_rows(ui, ROW_H, n, |ui, range| {
-                for i in range {
-                    let h = ix.hit(self.hits[i]);
-                    let selected = self.selected == Some(i);
-                    let (rect, resp) =
-                        ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW_H), egui::Sense::click());
-                    let v = ui.visuals();
-                    if selected {
-                        ui.painter().rect_filled(rect, 4.0, v.selection.bg_fill);
-                    } else if resp.hovered() {
-                        ui.painter().rect_filled(rect, 4.0, v.widgets.hovered.weak_bg_fill);
-                    }
-                    let text = if selected { v.selection.stroke.color } else { v.text_color() };
-                    let weak = if selected { text } else { v.weak_text_color() };
-                    let cols = Cols::new(rect.width());
-                    let name = if h.is_dir { format!("{}\\", h.name) } else { h.name.to_string() };
-                    let dir = h.path.parent().map(|d| d.display().to_string()).unwrap_or_default();
-                    let size = if !h.is_dir && h.size > 0 { sift_core::human_size(h.size) } else { String::new() };
-                    let date = format_date(h.modified);
-                    let cell = |(x0, x1): (f32, f32)| {
-                        egui::Rect::from_min_max(
-                            egui::pos2(rect.left() + x0, rect.top()),
-                            egui::pos2(rect.left() + x1 - 6.0, rect.bottom()),
-                        )
-                    };
-                    let put = |c: (f32, f32), text: String, color, right: bool, font: egui::FontId| {
-                        let r = cell(c);
-                        let p = ui.painter().with_clip_rect(r);
-                        let (pos, align) = if right {
-                            (egui::pos2(r.right(), r.center().y), egui::Align2::RIGHT_CENTER)
-                        } else {
-                            (egui::pos2(r.left() + 8.0, r.center().y), egui::Align2::LEFT_CENTER)
-                        };
-                        p.text(pos, align, text, font, color);
-                    };
-                    put(cols.name, name, text, false, egui::FontId::proportional(14.0));
-                    put(cols.path, dir, weak, false, egui::FontId::proportional(12.5));
-                    put(cols.size, size, weak, true, egui::FontId::monospace(12.5));
-                    put(cols.date, date, weak, false, egui::FontId::proportional(12.5));
-                    if resp.clicked() {
-                        clicked = Some(i);
-                    }
-                    if resp.double_clicked() {
-                        clicked = Some(i);
-                        double = true;
-                    }
-                }
-            });
-            self.scroll_y = out.state.clamped_offset().y;
-            if let Some(key) = sort_click {
-                // Same column again: ascending, descending, then back to relevance.
-                self.sort = match self.sort {
-                    Some((k, false)) if k == key => Some((key, true)),
-                    Some((k, true)) if k == key => None,
-                    _ => Some((key, false)),
-                };
-                self.search();
-            }
-            if let Some(i) = clicked {
-                self.selected = Some(i);
-                if double {
-                    self.reveal_selected();
                 }
             }
         });
-
-        self.frame_time = frame_start.elapsed();
-        if self.ix.is_none() {
-            ui.ctx().request_repaint_after(Duration::from_millis(500));
+        if let Some(a) = act {
+            self.act(&ctx, a);
         }
-    }
-}
-
-/// Column x-ranges inside a row: name 30 %, path takes the rest, then size and date.
-struct Cols {
-    total: f32,
-    name: (f32, f32),
-    path: (f32, f32),
-    size: (f32, f32),
-    date: (f32, f32),
-}
-
-impl Cols {
-    fn new(total: f32) -> Self {
-        let name_w = (total * 0.3).max(160.0);
-        let path_end = (total - SIZE_W - DATE_W).max(name_w + 80.0);
-        Cols {
-            total,
-            name: (0.0, name_w),
-            path: (name_w, path_end),
-            size: (path_end, path_end + SIZE_W),
-            date: (path_end + SIZE_W, path_end + SIZE_W + DATE_W),
-        }
-    }
-}
-
-#[derive(PartialEq, Clone, Copy)]
-enum Mode {
-    Search,
-    Disk,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum Key {
-    Root(u16),
-    Node(u32),
-}
-
-struct Row {
-    key: Key,
-    depth: usize,
-    /// Total of the parent folder, for the bar and the percentage.
-    parent_total: u64,
-}
-
-/// Folder tree sorted by size, expanded by click.
-#[derive(Default)]
-struct Disk {
-    expanded: HashSet<Key>,
-    rows: Vec<Row>,
-    built: bool,
-    selected: Option<usize>,
-    view: DiskView,
-    /// Top lists are computed once per index, the first time they are shown.
-    files: Option<Vec<(u32, u64)>>,
-    folders: Option<Vec<(u32, u64)>>,
-    exts: Option<Vec<(String, u64, u64)>>,
-}
-
-#[derive(Default, PartialEq, Clone, Copy)]
-enum DiskView {
-    #[default]
-    Tree,
-    Files,
-    Folders,
-    Types,
-}
-
-const TOP_N: usize = 1000;
-
-impl Disk {
-    fn rebuild(&mut self, ix: &Index) {
-        self.rows.clear();
-        for r in 0..ix.roots().len() as u16 {
-            let total = ix.root_total(r);
-            self.rows.push(Row { key: Key::Root(r), depth: 0, parent_total: total });
-            self.add_children(ix, Key::Root(r), 0, total);
-        }
-        self.built = true;
-    }
-
-    fn add_children(&mut self, ix: &Index, key: Key, depth: usize, total: u64) {
-        if !self.expanded.contains(&key) {
-            return;
-        }
-        let kids = match key {
-            Key::Root(r) => ix.top_by_size(r),
-            Key::Node(i) => ix.children_by_size(i),
-        };
-        for k in kids {
-            self.rows.push(Row { key: Key::Node(k), depth: depth + 1, parent_total: total });
-            self.add_children(ix, Key::Node(k), depth + 1, ix.info(k).total);
-        }
-    }
-
-    fn show(&mut self, ui: &mut egui::Ui, ix: &Index) {
-        ui.horizontal(|ui| {
-            let before = self.view;
-            ui.selectable_value(&mut self.view, DiskView::Tree, "Folders");
-            ui.selectable_value(&mut self.view, DiskView::Files, "Largest files");
-            ui.selectable_value(&mut self.view, DiskView::Folders, "Largest folders");
-            ui.selectable_value(&mut self.view, DiskView::Types, "File types");
-            if before != self.view {
-                self.selected = None;
-            }
-        });
-        ui.add_space(4.0);
-        match self.view {
-            DiskView::Tree => self.tree(ui, ix),
-            DiskView::Files => {
-                let items = self.files.get_or_insert_with(|| ix.largest_files(TOP_N));
-                if let Some(i) = Self::list(ui, ix, items, &mut self.selected) {
-                    sift_core::reveal(&ix.path(i));
-                }
-            }
-            DiskView::Folders => {
-                let items = self.folders.get_or_insert_with(|| ix.largest_folders(TOP_N));
-                if let Some(i) = Self::list(ui, ix, items, &mut self.selected) {
-                    sift_core::reveal(&ix.path(i));
-                }
-            }
-            DiskView::Types => {
-                let items = self.exts.get_or_insert_with(|| ix.by_extension(TOP_N));
-                Self::types(ui, items);
-            }
-        }
-    }
-
-    /// Rows of `(id, bytes)`: name, folder and size. Returns the id of a double-clicked row.
-    fn list(ui: &mut egui::Ui, ix: &Index, items: &[(u32, u64)], selected: &mut Option<usize>) -> Option<u32> {
-        let mut reveal = None;
-        egui::ScrollArea::vertical().auto_shrink(false).show_rows(ui, ROW_H, items.len(), |ui, range| {
-            for i in range {
-                let (id, bytes) = items[i];
-                let (rect, resp) =
-                    ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW_H), egui::Sense::click());
-                let v = ui.visuals();
-                if *selected == Some(i) {
-                    ui.painter().rect_filled(rect, 4.0, v.selection.bg_fill);
-                } else if resp.hovered() {
-                    ui.painter().rect_filled(rect, 4.0, v.widgets.hovered.weak_bg_fill);
-                }
-                let (text, weak) = (v.text_color(), v.weak_text_color());
-                let info = ix.info(id);
-                let name_w = (rect.width() * 0.3).max(160.0);
-                let size_w = SIZE_W + 8.0;
-                let p = ui.painter();
-                let cell = |x0: f32, x1: f32| {
-                    egui::Rect::from_min_max(
-                        egui::pos2(rect.left() + x0, rect.top()),
-                        egui::pos2(rect.left() + x1 - 6.0, rect.bottom()),
-                    )
-                };
-                let name = if info.is_dir { format!("{}\\", info.name) } else { info.name.to_string() };
-                p.with_clip_rect(cell(0.0, name_w)).text(
-                    egui::pos2(rect.left() + 8.0, rect.center().y),
-                    egui::Align2::LEFT_CENTER,
-                    name,
-                    egui::FontId::proportional(14.0),
-                    text,
-                );
-                let dir = ix.path(id).parent().map(|d| d.display().to_string()).unwrap_or_default();
-                p.with_clip_rect(cell(name_w, rect.width() - size_w)).text(
-                    egui::pos2(rect.left() + name_w + 8.0, rect.center().y),
-                    egui::Align2::LEFT_CENTER,
-                    dir,
-                    egui::FontId::proportional(12.5),
-                    weak,
-                );
-                p.text(
-                    egui::pos2(rect.right() - 8.0, rect.center().y),
-                    egui::Align2::RIGHT_CENTER,
-                    sift_core::human_size(bytes),
-                    egui::FontId::monospace(12.5),
-                    weak,
-                );
-                if resp.clicked() {
-                    *selected = Some(i);
-                }
-                if resp.double_clicked() {
-                    reveal = Some(id);
-                }
-            }
-        });
-        reveal
-    }
-
-    /// One row per extension: name, a bar relative to the biggest, count and size.
-    fn types(ui: &mut egui::Ui, items: &[(String, u64, u64)]) {
-        let max = items.first().map_or(1, |e| e.1.max(1));
-        egui::ScrollArea::vertical().auto_shrink(false).show_rows(ui, ROW_H, items.len(), |ui, range| {
-            for i in range {
-                let (ext, bytes, count) = &items[i];
-                let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW_H), egui::Sense::hover());
-                let v = ui.visuals();
-                let (text, weak, accent) = (v.text_color(), v.weak_text_color(), v.selection.bg_fill);
-                let p = ui.painter();
-                let label = if ext.is_empty() { "(no extension)".to_string() } else { format!(".{ext}") };
-                p.text(
-                    egui::pos2(rect.left() + 8.0, rect.center().y),
-                    egui::Align2::LEFT_CENTER,
-                    label,
-                    egui::FontId::proportional(14.0),
-                    text,
-                );
-                let bar_x = rect.left() + 180.0;
-                let avail = (rect.width() - 180.0 - SIZE_W - 120.0).max(0.0);
-                let frac = *bytes as f32 / max as f32;
-                p.rect_filled(
-                    egui::Rect::from_min_size(
-                        egui::pos2(bar_x, rect.top() + 6.0),
-                        egui::vec2(avail * frac, ROW_H - 12.0),
-                    ),
-                    2.0,
-                    accent,
-                );
-                p.text(
-                    egui::pos2(rect.right() - SIZE_W - 16.0, rect.center().y),
-                    egui::Align2::RIGHT_CENTER,
-                    format!("{count} files"),
-                    egui::FontId::proportional(12.5),
-                    weak,
-                );
-                p.text(
-                    egui::pos2(rect.right() - 8.0, rect.center().y),
-                    egui::Align2::RIGHT_CENTER,
-                    sift_core::human_size(*bytes),
-                    egui::FontId::monospace(12.5),
-                    weak,
-                );
-            }
-        });
-    }
-
-    fn tree(&mut self, ui: &mut egui::Ui, ix: &Index) {
-        if !self.built {
-            // Open the drives so the first view already shows something.
-            for r in 0..ix.roots().len() as u16 {
-                self.expanded.insert(Key::Root(r));
-            }
-            self.rebuild(ix);
-        }
-        let (bar_w, size_w, pct_w) = (160.0, SIZE_W, 60.0);
-        let mut toggle = None;
-        let mut reveal = None;
-        egui::ScrollArea::vertical().auto_shrink(false).show_rows(ui, ROW_H, self.rows.len(), |ui, range| {
-            for i in range {
-                let row = &self.rows[i];
-                let (rect, resp) =
-                    ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW_H), egui::Sense::click());
-                let (name, total, has_kids, path) = match row.key {
-                    Key::Root(r) => {
-                        let root = &ix.roots()[r as usize].0;
-                        (root.display().to_string(), ix.root_total(r), true, root.clone())
-                    }
-                    Key::Node(id) => {
-                        let info = ix.info(id);
-                        let name = if info.is_dir { format!("{}\\", info.name) } else { info.name.to_string() };
-                        (name, info.total, ix.has_children(id), ix.path(id))
-                    }
-                };
-                let v = ui.visuals();
-                if self.selected == Some(i) {
-                    ui.painter().rect_filled(rect, 4.0, v.selection.bg_fill);
-                } else if resp.hovered() {
-                    ui.painter().rect_filled(rect, 4.0, v.widgets.hovered.weak_bg_fill);
-                }
-                let (text, weak) = (v.text_color(), v.weak_text_color());
-                let accent = v.selection.bg_fill;
-                let frac = if row.parent_total > 0 { total as f32 / row.parent_total as f32 } else { 0.0 };
-                let bar_x = rect.right() - size_w - pct_w - bar_w - 8.0;
-                let p = ui.painter();
-                let bar = egui::Rect::from_min_size(
-                    egui::pos2(bar_x, rect.top() + 6.0),
-                    egui::vec2(bar_w * frac.clamp(0.0, 1.0), ROW_H - 12.0),
-                );
-                p.rect_filled(bar, 2.0, accent);
-                let arrow = match (has_kids, self.expanded.contains(&row.key)) {
-                    (false, _) => "  ",
-                    (true, true) => "▾ ",
-                    (true, false) => "▸ ",
-                };
-                let name_clip = egui::Rect::from_min_max(rect.min, egui::pos2(bar_x - 8.0, rect.bottom()));
-                p.with_clip_rect(name_clip).text(
-                    egui::pos2(rect.left() + 8.0 + row.depth as f32 * 16.0, rect.center().y),
-                    egui::Align2::LEFT_CENTER,
-                    format!("{arrow}{name}"),
-                    egui::FontId::proportional(14.0),
-                    text,
-                );
-                p.text(
-                    egui::pos2(rect.right() - pct_w - 8.0, rect.center().y),
-                    egui::Align2::RIGHT_CENTER,
-                    sift_core::human_size(total),
-                    egui::FontId::monospace(12.5),
-                    weak,
-                );
-                p.text(
-                    egui::pos2(rect.right() - 8.0, rect.center().y),
-                    egui::Align2::RIGHT_CENTER,
-                    format!("{:.0} %", frac * 100.0),
-                    egui::FontId::monospace(12.5),
-                    weak,
-                );
-                if resp.clicked() {
-                    self.selected = Some(i);
-                    if has_kids {
-                        toggle = Some(row.key);
-                    }
-                }
-                if resp.double_clicked() {
-                    reveal = Some(path);
-                }
-            }
-        });
-        if let Some(path) = reveal {
-            sift_core::reveal(&path);
-        }
-        if let Some(key) = toggle
-            && !self.expanded.remove(&key)
-        {
-            self.expanded.insert(key);
-        }
-        if toggle.is_some() {
-            self.rebuild(ix);
+        self.dialogs(&ctx);
+        if self.scanning.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(500));
         }
     }
 }
