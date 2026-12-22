@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::time::Duration;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_TIMEOUT};
-use windows_sys::Win32::System::Threading::WaitForSingleObject;
+use windows_sys::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
 use windows_sys::Win32::UI::Shell::*;
 
 pub(crate) struct Process(HANDLE);
@@ -21,6 +21,12 @@ impl Drop for Process {
             unsafe { CloseHandle(self.0) };
         }
     }
+}
+
+/// Lets the installer see that Sift is open (`AppMutex` in `installer/sift.iss`).
+/// The handle is never closed: Windows drops it when the process ends.
+pub fn mark_running() {
+    unsafe { CreateMutexW(std::ptr::null(), 0, wide("SiftIsRunning").as_ptr()) };
 }
 
 fn wide(s: &str) -> Vec<u16> {

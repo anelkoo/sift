@@ -1,0 +1,49 @@
+name: Release
+
+# Every push to main whose version (Cargo.toml) has no tag yet becomes a release.
+on:
+  push:
+    branches: [main]
+
+concurrency: release
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  release:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: version
+        run: |
+          $v = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
+          $new = -not (git tag --list "v$v")
+          "tag=v$v", "new=$("$new".ToLower())" | Add-Content $env:GITHUB_OUTPUT
+      - if: steps.version.outputs.new == 'true'
+        uses: dtolnay/rust-toolchain@stable
+      - if: steps.version.outputs.new == 'true'
+        uses: Swatinem/rust-cache@v2
+      - if: steps.version.outputs.new == 'true'
+        run: cargo test --workspace --locked
+      - if: steps.version.outputs.new == 'true'
+        name: Inno Setup
+        run: |
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) { choco install innosetup -y --no-progress }
+      - if: steps.version.outputs.new == 'true'
+        run: ./installer/build.ps1
+      - if: steps.version.outputs.new == 'true'
+        name: Publish
+        run: |
+          $files = Get-ChildItem "target/installer/$('${{ steps.version.outputs.tag }}' -replace '^v', 'sift-')-*"
+          $files | ForEach-Object { "$((Get-FileHash $_).Hash.ToLower())  $($_.Name)" } | Set-Content target/installer/SHA256SUMS.txt
+          gh release create '${{ steps.version.outputs.tag }}' $files.FullName target/installer/SHA256SUMS.txt --target '${{ github.sha }}' --generate-notes

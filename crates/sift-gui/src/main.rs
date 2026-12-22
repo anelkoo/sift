@@ -17,9 +17,14 @@ use std::time::{Duration, Instant};
 use theme::{pal, primary, semibold};
 
 fn main() -> eframe::Result {
+    #[cfg(windows)]
+    sift_core::mark_running();
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Sift")
+            .with_icon(
+                eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/sift.png")).expect("valid png"),
+            )
             .with_inner_size([1100.0, 720.0])
             .with_min_inner_size([760.0, 420.0]),
         ..Default::default()

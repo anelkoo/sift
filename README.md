@@ -4,6 +4,14 @@ Find any file instantly, see what is filling your disk, and uninstall programs w
 
 Early stage. Windows is the main platform. Search and disk usage also build for Linux, but nobody has run them on a real machine yet. The uninstaller is Windows only. See [PLAN.md](PLAN.md).
 
+## Install
+
+Get `sift-<version>-setup.exe` from the [releases](https://github.com/anelkoo/sift/releases). It installs for your user without admin rights and can put the `sift` command on your PATH. The portable zip needs no installation.
+
+The files are not signed, so Windows SmartScreen may warn on the first start. `SHA256SUMS.txt` in each release has the checksums.
+
+## Build
+
 ```powershell
 cargo build --release
 .\target\release\sift-gui.exe             # window
@@ -12,9 +20,11 @@ cargo build --release
 
 Run it as administrator for the fast NTFS index (the window has a button for that). Without admin rights Sift walks the folders instead, which is much slower on a full drive.
 
-## Commands
+`installer\build.ps1` builds the installer and the portable zip into `target\installer`. It needs Inno Setup 6 (`winget install JRSoftware.InnoSetup`).
 
-`cargo install --path crates/sift` puts `sift` on your PATH, so every terminal and AI tool finds it.
+To publish a release, raise `version` in the root `Cargo.toml`, run `cargo build` so `Cargo.lock` follows, and push both to `main`. GitHub Actions tests, builds and publishes it.
+
+## Commands
 
 ```powershell
 sift find ext:pdf invoice                       # filters: ext: size:>100mb size:<1kb file: folder:

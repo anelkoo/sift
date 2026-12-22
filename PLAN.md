@@ -116,9 +116,9 @@ Same UI on both systems, one backend per OS behind a shared trait.
 ### Milestone 5: polish and release
 - Settings: which drives, excluded paths, hotkey to open Sift.
 - Tray icon and global hotkey.
-- Windows: installer (Inno Setup or MSI via `cargo-wix`) and portable zip.
+- [x] Windows: installer (Inno Setup) and portable zip.
 - Linux: `.deb`, `.rpm`, AppImage and tarball.
-- GitHub Actions: build and test on Windows and Ubuntu, release on tag.
+- [x] GitHub Actions: build and test on Windows and Ubuntu, Windows release for every new version on `main`.
 
 ## Safety rules
 

@@ -14,7 +14,7 @@ pub mod trash;
 #[cfg(windows)]
 mod win;
 #[cfg(windows)]
-pub use win::{is_admin, relaunch_as_admin};
+pub use win::{is_admin, mark_running, relaunch_as_admin};
 #[cfg(windows)]
 pub(crate) use win::{hidden, shell_execute};
 

@@ -2,3 +2,6 @@
 resolver = "3"
 members = ["crates/*"]
 
+# Raising this number and pushing to main publishes a release (.github/workflows/release.yml).
+[workspace.package]
+version = "0.1.0"
