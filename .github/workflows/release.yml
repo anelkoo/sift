@@ -45,5 +45,6 @@ jobs:
         name: Publish
         run: |
           $files = Get-ChildItem "target/installer/$('${{ steps.version.outputs.tag }}' -replace '^v', 'sift-')-*"
-          $files | ForEach-Object { "$((Get-FileHash $_).Hash.ToLower())  $($_.Name)" } | Set-Content target/installer/SHA256SUMS.txt
+          # LF line ends: sha256sum -c cannot read CRLF.
+          $files | ForEach-Object { "$((Get-FileHash $_).Hash.ToLower())  $($_.Name)`n" } | Set-Content -NoNewline target/installer/SHA256SUMS.txt
           gh release create '${{ steps.version.outputs.tag }}' $files.FullName target/installer/SHA256SUMS.txt --target '${{ github.sha }}' --generate-notes
