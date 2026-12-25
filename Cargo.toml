@@ -4,4 +4,4 @@ members = ["crates/*"]
 
 # Raising this number and pushing to main publishes a release (.github/workflows/release.yml).
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
