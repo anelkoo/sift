@@ -35,7 +35,7 @@ enum Cmd {
     Find {
         #[arg(required = true)]
         query: Vec<String>,
-        #[arg(short, long, default_value_t = 100)]
+        #[arg(short = 'n', long, default_value_t = 100)]
         limit: usize,
         /// Default: closest name match first.
         #[arg(long, value_enum)]
@@ -47,7 +47,7 @@ enum Cmd {
         path: Option<PathBuf>,
         #[arg(long, value_enum, default_value_t = By::Items)]
         by: By,
-        #[arg(short, long, default_value_t = 20)]
+        #[arg(short = 'n', long, default_value_t = 20)]
         limit: usize,
     },
     /// Move files or folders to the Recycle Bin. Shows them only, unless --yes.

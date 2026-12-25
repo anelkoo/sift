@@ -2,7 +2,7 @@
 
 Find any file instantly, see what is filling your disk, and uninstall programs without leaving junk behind. One Windows tool, written in Rust.
 
-Early stage. Windows is the main platform. Search and disk usage also build for Linux, but nobody has run them on a real machine yet. The uninstaller is Windows only. See [PLAN.md](PLAN.md).
+Early stage. Windows is the main platform. Search, disk usage and delete also work on Linux, so far only tried on Ubuntu in WSL. There, a full scan skips network drives and other mounts that are not disks; name one to scan it (`sift du /mnt/nas`). The uninstaller is Windows only. See [PLAN.md](PLAN.md).
 
 ## Install
 

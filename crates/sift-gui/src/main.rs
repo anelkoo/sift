@@ -226,7 +226,7 @@ impl App {
     }
 
     fn delete(&mut self, ctx: &egui::Context, ix: Arc<RwLock<Index>>, ids: Vec<u32>, paths: Vec<PathBuf>) {
-        self.notice = "Moving to the Recycle Bin…".into();
+        self.notice = (if cfg!(windows) { "Moving to the Recycle Bin…" } else { "Moving to the Trash…" }).into();
         self.spawn(ctx, move || {
             let (mut done, mut failed) = (0, Vec::new());
             for (id, path) in ids.into_iter().zip(paths) {

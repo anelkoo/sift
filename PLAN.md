@@ -8,7 +8,7 @@ Sift is one Windows tool for three jobs:
 
 Written in Rust, open source (MIT). Two front ends: a GUI and a TUI (terminal UI), both on the same core.
 
-**Platforms:** Windows and Linux, both fully supported: every feature in this plan works on both. macOS comes later (not before Linux is done). The core already compiles on Unix (a plain directory walk instead of the MFT), but Linux is not built or tested yet. Per-OS parts:
+**Platforms:** Windows and Linux, both fully supported: every feature in this plan works on both. macOS comes later (not before Linux is done). The core already compiles on Unix (a plain directory walk instead of the MFT), and Linux is built in CI and was tried in WSL. Per-OS parts:
 
 | Part | Windows | Linux |
 |---|---|---|
@@ -68,7 +68,8 @@ Start with A. Move to B in milestone 4.
 - [x] Faster walk fallback: own parallel walk (rayon + `read_dir`), sizes from the directory listing, no extra `stat` per file. `C:` went from 321 s to 54 s, `Documents` from 30 s to 0.5 s.
 - [x] CI on Windows and Ubuntu (build, test, clippy).
 - [x] Linux roots from `/proc/self/mountinfo` (disk filesystems only, nested mounts walked once); reveal through the FileManager1 D-Bus call.
-- [ ] Real run on a Linux machine.
+- [x] Run on Ubuntu in WSL: CLI, TUI, window on X11, delete to the Trash.
+- [ ] Real run on a Linux desktop (showing a file in the file manager, Wayland).
 - [x] MFT scan reads size and modified time from `$MFT` records (code and parser tests done).
 - [ ] Run `sift stats` as admin on `C:` and check that most files have a size; compare the time with the 4.29 s from before.
 - [ ] Find out why the walk sees about 3.43 million entries on `C:` and the MFT about 3.19 million.

@@ -34,7 +34,15 @@ pub fn check_deletable(path: &Path) -> Result<PathBuf, String> {
     .map_err(|e| e.to_string())?;
     let real = plain(&real)?;
     if is_protected(&real) {
-        return Err("protected: Windows or your profile needs this".into());
+        return Err("protected: the system or your profile needs this".into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let above = real.parent().and_then(|d| d.metadata().ok());
+        if !meta.is_symlink() && above.is_some_and(|a| a.dev() != meta.dev()) {
+            return Err("protected: a drive is mounted here".into());
+        }
     }
     Ok(real)
 }
@@ -106,7 +114,7 @@ fn protected_dirs() -> (Vec<PathBuf>, Vec<PathBuf>) {
         keep.extend([".config", ".local/share", ".cache"].iter().map(|d| home.join(d)));
         keep.push(home);
     }
-    let sealed = ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/boot", "/etc", "/proc", "/sys", "/dev", "/run", "/System"];
+    let sealed = ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/boot", "/etc", "/var/lib", "/snap", "/proc", "/sys", "/dev", "/run", "/System"];
     (keep, sealed.iter().map(PathBuf::from).collect())
 }
 

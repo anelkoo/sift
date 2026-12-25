@@ -302,7 +302,12 @@ impl Index {
 
     fn add_walk(&mut self, root_id: u16, root: &Path, all_roots: &[PathBuf]) {
         // Other roots nested below this one (e.g. /home inside /) are walked on their own.
-        let skip: Vec<&Path> = all_roots.iter().map(|r| r.as_path()).filter(|r| *r != root).collect();
+        #[allow(unused_mut)]
+        let mut skip: Vec<&Path> = all_roots.iter().map(|r| r.as_path()).filter(|r| *r != root).collect();
+        #[cfg(target_os = "linux")]
+        let foreign = foreign_mounts(&parse_mounts(&std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default()));
+        #[cfg(target_os = "linux")]
+        skip.extend(foreign.iter().map(|p| p.as_path()));
         self.add_items(root_id, ROOT, scan_dir(root, &skip));
     }
 
@@ -473,7 +478,7 @@ pub fn default_roots() -> Vec<PathBuf> {
     } else {
         #[cfg(target_os = "linux")]
         if let Ok(text) = std::fs::read_to_string("/proc/self/mountinfo") {
-            let roots = parse_mountinfo(&text);
+            let roots = disk_roots(&parse_mounts(&text));
             if !roots.is_empty() {
                 return roots;
             }
@@ -482,34 +487,67 @@ pub fn default_roots() -> Vec<PathBuf> {
     }
 }
 
-/// Mount points of disk filesystems from `/proc/self/mountinfo`. Pseudo and
-/// network filesystems are left out. Mounts of the same device (bind mounts,
-/// btrfs subvolumes) count once, at the shortest path: the others are reached
-/// by walking into it.
+/// One line of `/proc/self/mountinfo`.
 #[cfg(any(target_os = "linux", test))]
-fn parse_mountinfo(text: &str) -> Vec<PathBuf> {
+struct Mount {
+    dev: String,
+    /// The folder of the filesystem that is mounted, `/` unless it is a bind mount or subvolume.
+    root: String,
+    point: String,
+    /// A disk filesystem, not a pseudo or network one.
+    disk: bool,
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_mounts(text: &str) -> Vec<Mount> {
     const DISK_FS: [&str; 15] = [
         "ext2", "ext3", "ext4", "xfs", "btrfs", "f2fs", "vfat", "exfat", "ntfs", "ntfs3", "fuseblk", "zfs",
         "jfs", "reiserfs", "bcachefs",
     ];
-    let mut by_dev: Vec<(&str, String)> = Vec::new();
-    for line in text.lines() {
-        let Some((head, tail)) = line.split_once(" - ") else { continue };
-        let fields: Vec<&str> = head.split(' ').collect();
-        let fstype = tail.split(' ').next().unwrap_or("");
-        if fields.len() < 5 || !DISK_FS.contains(&fstype) {
-            continue;
-        }
-        let (dev, mount) = (fields[2], unescape_mount(fields[4]));
-        match by_dev.iter_mut().find(|(d, _)| *d == dev) {
-            Some(e) if mount.len() < e.1.len() => e.1 = mount,
+    text.lines()
+        .filter_map(|line| {
+            let (head, tail) = line.split_once(" - ")?;
+            let fields: Vec<&str> = head.split(' ').collect();
+            Some(Mount {
+                dev: fields.get(2)?.to_string(),
+                root: unescape_mount(fields.get(3)?),
+                point: unescape_mount(fields.get(4)?),
+                disk: DISK_FS.contains(&tail.split(' ').next()?),
+            })
+        })
+        .collect()
+}
+
+/// Mount points of disk filesystems. Mounts of the same device (bind mounts,
+/// btrfs subvolumes) count once, at the shortest path: the others are reached
+/// by walking into it.
+#[cfg(any(target_os = "linux", test))]
+fn disk_roots(mounts: &[Mount]) -> Vec<PathBuf> {
+    let mut by_dev: Vec<(&str, &str)> = Vec::new();
+    for m in mounts.iter().filter(|m| m.disk) {
+        match by_dev.iter_mut().find(|(d, _)| *d == m.dev) {
+            Some(e) if m.point.len() < e.1.len() => e.1 = &m.point,
             Some(_) => {}
-            None => by_dev.push((dev, mount)),
+            None => by_dev.push((&m.dev, &m.point)),
         }
     }
     let mut roots: Vec<PathBuf> = by_dev.into_iter().map(|(_, m)| PathBuf::from(m)).collect();
     roots.sort();
     roots
+}
+
+/// Mount points a walk must not enter on its way: network and pseudo filesystems
+/// (NFS, the Windows drives in WSL, snaps), and bind mounts that show files a second time.
+#[cfg(any(target_os = "linux", test))]
+fn foreign_mounts(mounts: &[Mount]) -> Vec<PathBuf> {
+    let shown_elsewhere = |m: &Mount| {
+        let main = mounts.iter().filter(|o| o.dev == m.dev).min_by_key(|o| o.point.len()).unwrap_or(m);
+        // A folder mounted onto itself (Docker does this) hides the original, so it is no copy.
+        Path::new(&m.root)
+            .strip_prefix(&main.root)
+            .is_ok_and(|rest| Path::new(&main.point).join(rest) != Path::new(&m.point))
+    };
+    mounts.iter().filter(|m| !m.disk || shown_elsewhere(m)).map(|m| PathBuf::from(&m.point)).collect()
 }
 
 /// `/mnt/my\040disk` → `/mnt/my disk` (mountinfo writes space, tab, newline and backslash as octal).
@@ -557,16 +595,26 @@ pub fn open(p: &Path) {
     let _ = std::process::Command::new(if cfg!(target_os = "macos") { "open" } else { "xdg-open" }).arg(p).spawn();
 }
 
+/// `/a b,c` → `file:///a%20b%2Cc`. The comma matters too: `dbus-send` splits lists at it.
+#[cfg(target_os = "linux")]
+fn file_uri(p: &Path) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    let enc = |&b: &u8| match b {
+        b'/' | b'-' | b'_' | b'.' | b'~' | b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' => (b as char).to_string(),
+        _ => format!("%{b:02X}"),
+    };
+    "file://".to_string() + &p.as_os_str().as_bytes().iter().map(enc).collect::<String>()
+}
+
 /// Open the file manager with the file selected.
 pub fn reveal(p: &Path) {
     #[cfg(target_os = "linux")]
     {
         // The FileManager1 D-Bus interface selects the file in Nautilus, Dolphin, Nemo, Thunar...
-        let uri = format!("file://{}", p.display());
         let ok = std::process::Command::new("dbus-send")
             .args(["--session", "--print-reply", "--reply-timeout=2000", "--dest=org.freedesktop.FileManager1"])
             .args(["/org/freedesktop/FileManager1", "org.freedesktop.FileManager1.ShowItems"])
-            .arg(format!("array:string:{uri}"))
+            .arg(format!("array:string:{}", file_uri(p)))
             .arg("string:")
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -679,9 +727,29 @@ mod tests {
 27 22 0:30 / /mnt/nas rw - nfs4 srv:/x rw
 28 22 0:31 / /tmp rw - tmpfs tmpfs rw
 ";
-        let roots = parse_mountinfo(t);
+        let roots = disk_roots(&parse_mounts(t));
         let want: Vec<PathBuf> = ["/", "/home", "/mnt/my disk"].iter().map(PathBuf::from).collect();
         assert_eq!(roots, want);
+    }
+
+    #[test]
+    fn walk_skips_foreign_mounts_and_copies() {
+        let t = "\
+1 0 8:48 / / rw - ext4 /dev/sdd rw
+2 1 8:48 / /mnt/copy rw - ext4 /dev/sdd rw
+3 1 8:48 /var/lib/docker /var/lib/docker rw - ext4 /dev/sdd rw
+4 1 0:40 / /mnt/c rw - 9p C:\\134 rw
+5 1 0:26 /@ /disk rw - btrfs /dev/sda2 rw
+6 1 0:26 /@home /disk/home rw - btrfs /dev/sda2 rw
+";
+        let want: Vec<PathBuf> = ["/mnt/copy", "/mnt/c"].iter().map(PathBuf::from).collect();
+        assert_eq!(foreign_mounts(&parse_mounts(t)), want);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn uri_is_escaped() {
+        assert_eq!(file_uri(Path::new("/a b,ö%")), "file:///a%20b%2C%C3%B6%25");
     }
 
     #[test]
