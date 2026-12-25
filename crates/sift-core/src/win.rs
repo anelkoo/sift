@@ -49,6 +49,22 @@ pub(crate) fn shell_execute(file: &str, args: &str, verb: Option<&str>) -> Resul
     Ok(Process(info.hProcess))
 }
 
+/// Show the Windows properties window of a file or folder.
+/// It belongs to the calling thread, which has to keep handling window messages.
+pub fn properties(p: &Path) -> Result<(), String> {
+    let (file, verb) = (wide(&p.to_string_lossy()), wide("properties"));
+    let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
+    info.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
+    info.fMask = SEE_MASK_INVOKEIDLIST;
+    info.lpFile = file.as_ptr();
+    info.lpVerb = verb.as_ptr();
+    info.nShow = 1;
+    if unsafe { ShellExecuteExW(&mut info) } == 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    Ok(())
+}
+
 /// A command that does not flash a console window.
 pub(crate) fn hidden(exe: &Path) -> std::process::Command {
     use std::os::windows::process::CommandExt;

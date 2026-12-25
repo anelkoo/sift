@@ -30,7 +30,7 @@ impl Programs {
         self.all.as_ref()?.as_ref().ok()?.iter().find(|p| p.id == *id)
     }
 
-    /// Returns true when a program was double-clicked.
+    /// Returns true when the selected program should be uninstalled.
     pub fn show(&mut self, ui: &mut Ui) -> bool {
         let field = ui.add(
             egui::TextEdit::singleline(&mut self.filter)
@@ -93,10 +93,26 @@ impl Programs {
                 cell(ui, rect, date, &prog.installed, font(13.0), p.weak, true);
                 let bytes = if prog.size > 0 { human_size(prog.size) } else { String::new() };
                 cell(ui, rect, size, &bytes, font(13.0), p.text, true);
-                if resp.clicked() {
+                if resp.clicked() || resp.secondary_clicked() {
                     self.selected = Some(prog.id.clone());
                 }
                 open |= resp.double_clicked();
+                resp.context_menu(|ui| {
+                    if let Some(dir) = prog.location.as_ref().filter(|d| d.is_dir())
+                        && ui.button("Open folder").clicked()
+                    {
+                        sift_core::open(dir);
+                        ui.close();
+                    }
+                    if ui.button("Copy name").clicked() {
+                        ui.ctx().copy_text(prog.name.clone());
+                        ui.close();
+                    }
+                    if ui.button(if prog.broken { "Find leftovers…" } else { "Uninstall…" }).clicked() {
+                        open = true;
+                        ui.close();
+                    }
+                });
             }
         });
         open

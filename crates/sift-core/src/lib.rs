@@ -14,7 +14,7 @@ pub mod trash;
 #[cfg(windows)]
 mod win;
 #[cfg(windows)]
-pub use win::{is_admin, mark_running, relaunch_as_admin};
+pub use win::{is_admin, mark_running, properties, relaunch_as_admin};
 #[cfg(windows)]
 pub(crate) use win::{hidden, shell_execute};
 
@@ -372,12 +372,25 @@ impl Index {
     }
 
     /// Ids of entries that match every whitespace-separated term, at most `limit`.
-    /// A term with `*` or `?` is a glob over the whole name; any other term is a
-    /// case-insensitive substring. Filters: `ext:pdf,docx`, `size:>100mb`,
-    /// `size:<1kb`, `file:` and `folder:`.
+    /// Case never matters. A term with `*` (any run) or `?` (one character) is a
+    /// glob over the whole name; any other term may sit anywhere in the name. `_`
+    /// is also one character. `"my file"` is exactly that name, with or without its
+    /// extension, and nothing in quotes is special: `*"my file"*` finds it anywhere.
+    /// Filters: `ext:pdf,docx`, `size:>100mb`, `size:<1kb`, `file:` and `folder:`.
+    /// A leading `!` excludes what the term matches.
     pub fn search(&self, query: &str, limit: usize) -> Vec<u32> {
         let query = query.to_ascii_lowercase();
-        let terms: Vec<Term> = query.split_whitespace().map(Term::parse).collect();
+        let mut quoted = false;
+        let words = query.split(|c: char| {
+            quoted ^= c == '"';
+            c.is_whitespace() && !quoted
+        });
+        // `(excluded, term)`. A lone `!` or `""` is a term still being typed.
+        let terms: Vec<(bool, Term)> = words
+            .map(|w| w.strip_prefix('!').map_or((false, w), |rest| (true, rest)))
+            .filter(|(_, w)| w.chars().any(|c| c != '"'))
+            .map(|(not, w)| (not, Term::parse(w)))
+            .collect();
         if terms.is_empty() {
             return Vec::new();
         }
@@ -387,7 +400,7 @@ impl Index {
             .enumerate()
             .filter(|(_, n)| {
                 let name = &self.lower[n.name_start as usize..(n.name_start + n.name_len) as usize];
-                !n.gone && terms.iter().all(|t| t.matches(name, n))
+                !n.gone && terms.iter().all(|(not, t)| t.matches(name, n) != *not)
             })
             .map(|(i, _)| i as u32)
             .collect();
@@ -400,8 +413,11 @@ impl Index {
 
 /// One part of a query, already lowercase.
 enum Term<'a> {
-    Text(&'a str),
-    Glob(&'a str),
+    Text(String),
+    /// The whole name, with or without its extension.
+    Exact(&'a str),
+    /// Pattern for `glob`.
+    Glob(Vec<u8>),
     Ext(Vec<&'a str>),
     Bigger(u64),
     Smaller(u64),
@@ -420,17 +436,41 @@ impl<'a> Term<'a> {
             return Term::Smaller(n);
         }
         match t {
-            "folder:" => Term::Folder(true),
-            "file:" => Term::Folder(false),
-            _ if t.contains(['*', '?']) => Term::Glob(t),
-            _ => Term::Text(t),
+            "folder:" => return Term::Folder(true),
+            "file:" => return Term::Folder(false),
+            _ => {}
         }
+        if let Some(q) = t.strip_prefix('"').map(|q| q.strip_suffix('"').unwrap_or(q))
+            && !q.contains('"')
+        {
+            return Term::Exact(q);
+        }
+        // Every second piece was inside quotes.
+        let (mut pat, mut whole) = (Vec::new(), false);
+        for (i, piece) in t.split('"').enumerate() {
+            whole |= i % 2 == 0 && piece.contains(['*', '?']);
+            pat.extend(piece.bytes().map(|b| match b {
+                b'*' if i % 2 == 0 => ANY,
+                b'?' | b'_' if i % 2 == 0 => ONE,
+                _ => b,
+            }));
+        }
+        if !whole && !pat.contains(&ONE) {
+            return Term::Text(t.replace('"', ""));
+        }
+        if !whole {
+            // `_` alone must not tie the term to the whole name: `my_file` still finds `my_file.txt`.
+            pat.insert(0, ANY);
+            pat.push(ANY);
+        }
+        Term::Glob(pat)
     }
 
     fn matches(&self, name: &str, n: &Node) -> bool {
         match self {
-            Term::Text(t) => name.contains(t),
-            Term::Glob(t) => glob(t.as_bytes(), name.as_bytes()),
+            Term::Text(t) => name.contains(t.as_str()),
+            Term::Exact(t) => name == *t || name.rsplit_once('.').is_some_and(|(stem, _)| stem == *t),
+            Term::Glob(t) => glob(t, name.as_bytes()),
             Term::Ext(list) => !n.is_dir && name.rsplit_once('.').is_some_and(|(_, e)| list.contains(&e)),
             Term::Bigger(b) => !n.is_dir && n.size > *b,
             Term::Smaller(b) => !n.is_dir && n.size < *b,
@@ -624,9 +664,14 @@ pub fn reveal(p: &Path) {
             return;
         }
     }
-    let _ = if cfg!(windows) {
-        std::process::Command::new("explorer").arg(format!("/select,{}", p.display())).spawn()
-    } else if cfg!(target_os = "macos") {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // Only the path may be quoted. `arg` quotes the whole argument, and Explorer then opens Documents.
+        let _ = std::process::Command::new("explorer").raw_arg(format!("/select,\"{}\"", p.display())).spawn();
+    }
+    #[cfg(not(windows))]
+    let _ = if cfg!(target_os = "macos") {
         std::process::Command::new("open").arg("-R").arg(p).spawn()
     } else {
         std::process::Command::new("xdg-open").arg(p.parent().unwrap_or(p)).spawn()
@@ -682,14 +727,25 @@ fn is_pseudo_fs(p: &Path) -> bool {
             .any(|s| p == Path::new(s))
 }
 
-/// `*` matches any run, `?` one byte.
+/// Wildcards in a `glob` pattern. These bytes never occur in UTF-8, so a quoted `*` stays a plain `*`.
+const ANY: u8 = 0xFF;
+const ONE: u8 = 0xFE;
+
+/// `ANY` matches any run, `ONE` one character. `s` must be UTF-8.
 fn glob(pat: &[u8], s: &[u8]) -> bool {
     let (mut p, mut i, mut star, mut mark) = (0, 0, None, 0);
+    let inside_char = |i: usize| s.get(i).is_some_and(|b| b & 0xC0 == 0x80);
     while i < s.len() {
-        if p < pat.len() && (pat[p] == b'?' || pat[p] == s[i]) {
+        if p < pat.len() && pat[p] == ONE && !inside_char(i) {
             p += 1;
             i += 1;
-        } else if p < pat.len() && pat[p] == b'*' {
+            while inside_char(i) {
+                i += 1;
+            }
+        } else if p < pat.len() && pat[p] == s[i] {
+            p += 1;
+            i += 1;
+        } else if p < pat.len() && pat[p] == ANY {
             star = Some(p);
             mark = i;
             p += 1;
@@ -701,7 +757,7 @@ fn glob(pat: &[u8], s: &[u8]) -> bool {
             return false;
         }
     }
-    pat[p..].iter().all(|&c| c == b'*')
+    pat[p..].iter().all(|&c| c == ANY)
 }
 
 #[cfg(test)]
@@ -710,10 +766,43 @@ mod tests {
 
     #[test]
     fn glob_matches() {
-        assert!(glob(b"*.rs", b"lib.rs"));
-        assert!(glob(b"l?b.*", b"lib.rs"));
-        assert!(!glob(b"*.rs", b"lib.rst"));
-        assert!(glob(b"*", b""));
+        let glob = |t: &str, name: &str| matches!(Term::parse(t), Term::Glob(p) if glob(&p, name.as_bytes()));
+        assert!(glob("*.rs", "lib.rs"));
+        assert!(glob("l?b.*", "lib.rs"));
+        assert!(!glob("*.rs", "lib.rst"));
+        assert!(glob("*", ""));
+        assert!(glob("a*x.zip", "abcx.zip") && !glob("a*x.zip", "bax.zip") && !glob("a*x.zip", "ax.zip.bak"));
+        // One character, however many bytes it has.
+        assert!(glob("f?r", "für") && glob("*f_r", "für") && !glob("a*__x", "aüx"));
+    }
+
+    #[test]
+    fn search_wildcards_quotes_and_exclude() {
+        let dir = std::env::temp_dir().join(format!("sift-syntax-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in ["my_file.txt", "my-file.txt", "my file.txt", "my file 2.zip", "Ab.zip"] {
+            std::fs::write(dir.join(f), b"1").unwrap();
+        }
+        let ix = Index::build(std::slice::from_ref(&dir));
+        let find = |q: &str| {
+            let mut v: Vec<_> = ix.search(q, 99).into_iter().map(|i| ix.info(i).name.to_string()).collect();
+            v.sort();
+            v.join("|")
+        };
+        assert_eq!(find("my_file"), "my file 2.zip|my file.txt|my-file.txt|my_file.txt");
+        assert_eq!(find("a_.zip"), "Ab.zip");
+        assert_eq!(find(r#""my_file""#), "my_file.txt");
+        assert_eq!(find(r#""My File""#), "my file.txt");
+        assert_eq!(find(r#""my file.txt""#), "my file.txt");
+        assert_eq!(find(r#""my file"#), "my file.txt");
+        assert_eq!(find(r#""my*""#), "");
+        assert_eq!(find(r#"*"my file"*"#), "my file 2.zip|my file.txt");
+        assert_eq!(find(r#"my"_"file"#), "my_file.txt");
+        assert_eq!(find(r#"my !*.zip !"my file""#), "my-file.txt|my_file.txt");
+        assert_eq!(find("!ext:txt !2"), "Ab.zip");
+        assert_eq!(find(r#"ab ! "" !""#), "Ab.zip");
+        assert_eq!(find(r#"ext:zip "my file"#), "");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

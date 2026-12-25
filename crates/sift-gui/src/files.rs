@@ -10,6 +10,9 @@ pub enum Act {
     Open,
     Reveal,
     CopyPath,
+    CopyName,
+    #[cfg(windows)]
+    Properties,
     Delete,
 }
 
@@ -103,6 +106,11 @@ pub fn menu(resp: &Response, picked: &mut Picked, row: usize, id: u32) -> Option
             item(REVEAL, Act::Reveal);
         }
         item(if n == 1 { "Copy path" } else { "Copy paths" }, Act::CopyPath);
+        item(if n == 1 { "Copy name" } else { "Copy names" }, Act::CopyName);
+        #[cfg(windows)]
+        if n == 1 {
+            item("Properties", Act::Properties);
+        }
         item(TRASH, Act::Delete);
     });
     act

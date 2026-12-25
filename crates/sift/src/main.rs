@@ -29,7 +29,10 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Find files and folders by name (`*` and `?` work).
+    /// Find files and folders by name.
+    ///
+    /// Wildcards: `*` any text, `?` or `_` one character. '"my file"' finds exactly
+    /// that name, !word excludes.
     ///
     /// Filters: ext:pdf,docx  size:>100mb  size:<1kb  file:  folder:
     Find {

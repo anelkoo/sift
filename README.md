@@ -35,6 +35,22 @@ sift uninstall "7-Zip 25.01 (x64)" --quiet --yes  # then lists the leftovers
 sift leftovers "7-Zip"
 ```
 
+### Search syntax
+
+Works the same in the window, the terminal UI and `sift find`. Every term must match the name; upper and lower case are the same.
+
+| Type | Finds |
+|---|---|
+| `report` | names with `report` anywhere |
+| `a*x.zip` | names that start with `a` and end with `x.zip` |
+| `a?.zip` | `ab.zip`, `a1.zip`: `?` is one character, and the pattern covers the whole name |
+| `my_file` | `my_file.txt`, `my-file 2.txt`: `_` is one character too, but the term may sit anywhere in the name |
+| `"my file"` | exactly that name, with or without the extension. `*`, `?`, `_` and `!` are plain characters in quotes |
+| `*"my file"*` | names with `my file` anywhere |
+| `report !old !*.tmp !ext:zip` | `report`, but without everything that matches a term after `!` |
+
+`!` checks the name only: `!node_modules` hides the folder itself, not the files in it. In a shell, put single quotes around the query so the double quotes arrive: `sift find '"my file"'`. Windows PowerShell 5.1 drops them even then; use PowerShell 7.
+
 ### For scripts and AI agents
 
 - Every command except `tui` takes `--json`. Sizes are bytes, times are Unix seconds. Errors are `{"error": "..."}`.

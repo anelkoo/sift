@@ -82,7 +82,8 @@ impl Search {
         self.picked.clear();
         if let Some((tx, _)) = &self.link {
             self.sent += 1;
-            let _ = tx.send((self.sent, format!("{} {}", self.query, FILTERS[self.filter].1), self.sort));
+            // The filter goes first, or a quote still open in the query would swallow it.
+            let _ = tx.send((self.sent, format!("{} {}", FILTERS[self.filter].1, self.query), self.sort));
         }
     }
 
@@ -177,7 +178,7 @@ impl Search {
             return act;
         };
         if self.query.trim().is_empty() && self.filter == 0 {
-            theme::empty(ui, "Type a name to search all drives", "Also works: *.pdf   ext:jpg,png   size:>1gb   folder:");
+            theme::empty(ui, "Type a name to search all drives", "Also works: a*x.zip   a_.zip   \"exact name\"   !exclude   ext:jpg,png   size:>1gb   folder:");
             return act;
         }
         if self.hits.is_empty() {

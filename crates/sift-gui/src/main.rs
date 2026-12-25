@@ -207,6 +207,18 @@ impl App {
                 ctx.copy_text(text.join("\n"));
                 self.notice = if text.len() == 1 { "Path copied".into() } else { format!("{} paths copied", text.len()) };
             }
+            Act::CopyName => {
+                let mut names: Vec<&str> = ids.iter().map(|&i| ix.info(i).name).collect();
+                names.sort();
+                ctx.copy_text(names.join("\n"));
+                self.notice = if names.len() == 1 { "Name copied".into() } else { format!("{} names copied", names.len()) };
+            }
+            #[cfg(windows)]
+            Act::Properties => {
+                if let Some(Err(e)) = paths.first().map(|p| sift_core::properties(p)) {
+                    self.notice = e;
+                }
+            }
             Act::Delete if !ids.is_empty() => {
                 // A folder takes its contents along, so entries inside a selected folder are dropped.
                 let mut both: Vec<(PathBuf, u32)> = paths.into_iter().zip(ids).collect();
